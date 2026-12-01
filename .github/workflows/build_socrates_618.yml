@@ -70,10 +70,39 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache cpio curl device-tree-compiler \
-            dwarves erofs-utils flex git kmod libclang-dev libdw-dev libelf-dev \
-            libncurses-dev libssl-dev lz4 pkg-config python3 rsync tar unzip xz-utils zip zstd
-          pahole --version
+            bc bison build-essential ccache cmake cpio curl device-tree-compiler \
+            erofs-utils flex git kmod libclang-dev libdw-dev libelf-dev \
+            libncurses-dev libssl-dev lz4 ninja-build pkg-config python3 rsync tar unzip xz-utils zip zstd zlib1g-dev
+
+      - name: 恢复 pahole v1.29 缓存
+        id: pahole-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.local
+          key: pahole-v1.29-ubuntu-24.04
+
+      - name: 编译安装 pahole v1.29 (突破 Ubuntu 1.25 的 4096 per-CPU 变量上限)
+        if: steps.pahole-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --recurse-submodules --shallow-submodules -b v1.29 https://github.com/acmel/dwarves.git /tmp/dwarves
+          cmake -S /tmp/dwarves -B /tmp/dwarves/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${HOME}/.local" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_RPATH="${HOME}/.local/lib" \
+            -D__LIB=lib
+          cmake --build /tmp/dwarves/build -j"$(nproc)"
+          cmake --install /tmp/dwarves/build
+          rm -rf /tmp/dwarves
+          "${HOME}/.local/bin/pahole" --version
+
+      - name: 立即保存 pahole v1.29 缓存
+        if: steps.pahole-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local
+          key: pahole-v1.29-ubuntu-24.04
 
       - name: 检出 6.18 主内核仓 (KuryxCherry/xiaomikernel)
         uses: actions/checkout@v4
@@ -156,7 +185,8 @@ jobs:
           ln -sf "$(command -v ccache)" "${CCACHE_BIN}/clang"
           ln -sf "$(command -v ccache)" "${CCACHE_BIN}/clang++"
 
-          export PATH="${CCACHE_BIN}:${WS}/toolchain/clang/bin:${HOME}/.cargo/bin:${PATH}"
+          export PATH="${HOME}/.local/bin:${CCACHE_BIN}:${WS}/toolchain/clang/bin:${HOME}/.cargo/bin:${PATH}"
+          export LD_LIBRARY_PATH="${HOME}/.local/lib:${LD_LIBRARY_PATH:-}"
           export CCACHE_DIR="${HOME}/.cache/ccache"
           export KBUILD_BUILD_USER="github-actions"
           export KBUILD_BUILD_HOST="socrates-618-ci"
@@ -169,6 +199,7 @@ jobs:
           clang --version
           rustc --version
           bindgen --version
+          pahole --version
           ccache -M 4G
           ccache -z
 
@@ -182,6 +213,7 @@ jobs:
             HOSTCC=clang
             HOSTCXX=clang++
             DEPMOD=depmod
+            PAHOLE="${HOME}/.local/bin/pahole"
             DTC_EXT="$(command -v dtc)"
           )
 
@@ -278,14 +310,17 @@ jobs:
           kcflags_str = "KCFLAGS=-Wno-unused-but-set-global " + " ".join(defs)
 
           env = os.environ.copy()
-          env["PATH"] = f"{ws}/toolchain/ccache-bin:{ws}/toolchain/clang/bin:{env['PATH']}"
-          env["CCACHE_DIR"] = str(pathlib.Path.home() / ".cache/ccache")
+          home = pathlib.Path.home()
+          env["PATH"] = f"{home}/.local/bin:{ws}/toolchain/ccache-bin:{ws}/toolchain/clang/bin:{env['PATH']}"
+          env["LD_LIBRARY_PATH"] = f"{home}/.local/lib:" + env.get("LD_LIBRARY_PATH", "")
+          env["CCACHE_DIR"] = str(home / ".cache/ccache")
           jobs = os.cpu_count() or 4
 
           base_make = [
               "make", "-C", str(ksrc), f"O={kout}",
               "ARCH=arm64", "LLVM=1", "LLVM_IAS=1", "CROSS_COMPILE=aarch64-linux-gnu-",
               "CC=clang", "HOSTCC=clang", "HOSTCXX=clang++",
+              f"PAHOLE={home}/.local/bin/pahole",
               f"NOSTDINC_FLAGS=-nostdinc -I{vinc} -I{vinc}/uapi",
               "HOSTCFLAGS=-Wno-unused-but-set-global",
               kcflags_str,
