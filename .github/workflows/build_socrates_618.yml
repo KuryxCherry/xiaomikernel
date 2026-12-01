@@ -89,9 +89,9 @@ jobs:
           path: kernel/xiaomi/socrates-modules
           fetch-depth: 1
 
-      - name: 缓存并准备 AOSP Clang r596125
+      - name: 恢复 AOSP Clang r596125 缓存
         id: clang-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/toolchain/clang
           key: aosp-clang-${{ env.CLANG_VERSION }}
@@ -102,9 +102,16 @@ jobs:
           mkdir -p "${{ github.workspace }}/toolchain/clang"
           curl -fSL "${{ env.CLANG_URL }}" | tar -xz -C "${{ github.workspace }}/toolchain/clang"
 
-      - name: 缓存 bindgen-cli 0.72.1
+      - name: 立即保存 AOSP Clang r596125 缓存
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/toolchain/clang
+          key: aosp-clang-${{ env.CLANG_VERSION }}
+
+      - name: 恢复 bindgen-cli 0.72.1 缓存
         id: bindgen-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/bindgen
           key: bindgen-cli-0.72.1-ubuntu-24.04
@@ -119,11 +126,19 @@ jobs:
           rustc --version
           "${HOME}/.cargo/bin/bindgen" --version
 
-      - name: 缓存 ccache
-        uses: actions/cache@v4
+      - name: 立即保存 bindgen-cli 0.72.1 缓存
+        if: steps.bindgen-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/bindgen
+          key: bindgen-cli-0.72.1-ubuntu-24.04
+
+      - name: 恢复 ccache 缓存
+        id: ccache-restore
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-socrates-618-${{ env.CLANG_VERSION }}-${{ inputs.lto_mode }}-${{ github.sha }}
+          key: ccache-socrates-618-${{ env.CLANG_VERSION }}-${{ inputs.lto_mode }}-${{ github.run_id }}
           restore-keys: |
             ccache-socrates-618-${{ env.CLANG_VERSION }}-${{ inputs.lto_mode }}-
 
@@ -423,8 +438,17 @@ jobs:
           ccache -s | tee "${{ github.workspace }}/dist/ccache_stats.txt"
 
       - name: 上传构建产物与外置模块审计日志
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: socrates-618-${{ inputs.lto_mode }}-${{ steps.kernel.outputs.short_sha }}
+          name: socrates-618-${{ inputs.lto_mode }}-${{ steps.kernel.outputs.short_sha || github.run_id }}
           path: ${{ github.workspace }}/dist/*
+          if-no-files-found: ignore
           retention-days: 14
+
+      - name: 保存 ccache 缓存
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-socrates-618-${{ env.CLANG_VERSION }}-${{ inputs.lto_mode }}-${{ github.run_id }}
