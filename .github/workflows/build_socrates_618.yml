@@ -1,0 +1,430 @@
+name: Build Redmi K60 Pro (socrates) Linux 6.18 Kernel + Modules
+
+on:
+  workflow_dispatch:
+    inputs:
+      lto_mode:
+        description: "Clang LTO 模式（bring-up 阶段推荐 none，支持 BTF + Rust + 极速编译）"
+        required: true
+        default: "none"
+        type: choice
+        options:
+          - none
+          - thin
+      modules_repo:
+        description: "6.18 外置驱动仓库（owner/repo）"
+        required: true
+        default: "KuryxCherry/mod"
+        type: string
+      modules_ref:
+        description: "6.18 外置驱动分支或提交"
+        required: true
+        default: "socrates-6.18"
+        type: string
+      modules_mode:
+        description: "外置驱动编译模式（audit 记录全部结果不中断；strict 遇错即停）"
+        required: true
+        default: "audit"
+        type: choice
+        options:
+          - audit
+          - strict
+      only_modules:
+        description: "仅编译指定外置模块子集（逗号分隔，留空则全量编译）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CLANG_VERSION: r596125
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r596125.tar.gz
+  RUST_VERSION: "1.91.1"
+  CCACHE_COMPRESS: "1"
+  CCACHE_COMPRESSLEVEL: "6"
+  CCACHE_SLOPPINESS: "time_macros,file_macro"
+  CCACHE_NOHASHDIR: "1"
+
+jobs:
+  build-618:
+    name: Build socrates 6.18 (${{ inputs.lto_mode }} / ${{ inputs.modules_mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: 检查并按需释放磁盘空间
+        run: |
+          AVAIL_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "Available disk: ${AVAIL_GB}G"
+          if [ "${AVAIL_GB:-0}" -lt 35 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          fi
+          df -h /
+
+      - name: 安装内核与 Rust/BTF 编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl device-tree-compiler \
+            dwarves erofs-utils flex git kmod libclang-dev libdw-dev libelf-dev \
+            libncurses-dev libssl-dev lz4 pkg-config python3 rsync tar unzip xz-utils zip zstd
+          pahole --version
+
+      - name: 检出 6.18 主内核仓 (KuryxCherry/xiaomikernel)
+        uses: actions/checkout@v4
+        with:
+          path: kernel/xiaomi/socrates
+          fetch-depth: 1
+
+      - name: 检出 6.18 外置驱动仓 (KuryxCherry/mod)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.modules_repo }}
+          ref: ${{ inputs.modules_ref }}
+          path: kernel/xiaomi/socrates-modules
+          fetch-depth: 1
+
+      - name: 缓存并准备 AOSP Clang r596125
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/toolchain/clang
+          key: aosp-clang-${{ env.CLANG_VERSION }}
+
+      - name: 下载 AOSP Clang r596125
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ github.workspace }}/toolchain/clang"
+          curl -fSL "${{ env.CLANG_URL }}" | tar -xz -C "${{ github.workspace }}/toolchain/clang"
+
+      - name: 缓存 bindgen-cli 0.71.1
+        id: bindgen-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/bindgen
+          key: bindgen-cli-0.71.1-ubuntu-24.04
+
+      - name: 准备 Rust 1.91.1 与 bindgen-cli 0.71.1 (用于 CONFIG_ASHMEM)
+        run: |
+          rustup toolchain install "${{ env.RUST_VERSION }}" --profile minimal --component rust-src
+          rustup default "${{ env.RUST_VERSION }}"
+          if [ ! -x "${HOME}/.cargo/bin/bindgen" ]; then
+            cargo install --locked bindgen-cli --version 0.71.1
+          fi
+          rustc --version
+          "${HOME}/.cargo/bin/bindgen" --version
+
+      - name: 缓存 ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-socrates-618-${{ env.CLANG_VERSION }}-${{ inputs.lto_mode }}-${{ github.sha }}
+          restore-keys: |
+            ccache-socrates-618-${{ env.CLANG_VERSION }}-${{ inputs.lto_mode }}-
+
+      - name: 编译 Linux 6.18 主内核 Image 与 Kalama 内置模块
+        id: kernel
+        run: |
+          set -euo pipefail
+          WS="${{ github.workspace }}"
+          KSRC="${WS}/kernel/xiaomi/socrates"
+          KOUT="${WS}/out/socrates-618"
+          STAGE="${WS}/out/modules_stage"
+          DIST="${WS}/dist"
+          CCACHE_BIN="${WS}/toolchain/ccache-bin"
+          mkdir -p "${KOUT}" "${STAGE}" "${DIST}" "${CCACHE_BIN}"
+          ln -sf "$(command -v ccache)" "${CCACHE_BIN}/clang"
+          ln -sf "$(command -v ccache)" "${CCACHE_BIN}/clang++"
+
+          export PATH="${CCACHE_BIN}:${WS}/toolchain/clang/bin:${HOME}/.cargo/bin:${PATH}"
+          export CCACHE_DIR="${HOME}/.cache/ccache"
+          export KBUILD_BUILD_USER="github-actions"
+          export KBUILD_BUILD_HOST="socrates-618-ci"
+          mkdir -p "${CCACHE_DIR}"
+
+          if ls "${WS}/toolchain/clang/lib"/libclang.so* >/dev/null 2>&1; then
+            export LIBCLANG_PATH="${WS}/toolchain/clang/lib"
+          fi
+
+          clang --version
+          rustc --version
+          bindgen --version
+          ccache -M 4G
+          ccache -z
+
+          MAKE_ARGS=(
+            O="${KOUT}"
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CC=clang
+            HOSTCC=clang
+            HOSTCXX=clang++
+            DEPMOD=depmod
+            DTC_EXT="$(command -v dtc)"
+          )
+
+          cd "${KSRC}"
+          make "${MAKE_ARGS[@]}" rustavailable
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" gki_defconfig socrates_618.config
+
+          if [ "${{ inputs.lto_mode }}" = "thin" ]; then
+            ./scripts/config --file "${KOUT}/.config" \
+              -d LTO_NONE -d LTO_CLANG_FULL -e LTO_CLANG_THIN \
+              -d DEBUG_INFO_BTF -d MODVERSIONS -d GENDWARFKSYMS
+          else
+            ./scripts/config --file "${KOUT}/.config" \
+              -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE
+          fi
+
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "=== Verified key 6.18 .config entries ==="
+          grep -E '^(CONFIG_LOCALVERSION|CONFIG_RUST|CONFIG_ASHMEM|CONFIG_LTO_|CONFIG_DEBUG_INFO_BTF|CONFIG_KALAMA_GCC|CONFIG_PINCTRL_KALAMA|CONFIG_INTERCONNECT_QCOM_SM8550|CONFIG_SCHED_WALT|CONFIG_CPU_IDLE_GOV_QCOM_LPM|CONFIG_QCOM_DCVS|CONFIG_QCOM_SPMI_ADC5_GEN3|CONFIG_IR_SPI|CONFIG_MTD_OOPS)' "${KOUT}/.config" || true
+
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" \
+            'RUSTFLAGS_ashmem.o=-A unreachable_code' \
+            Image modules
+
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" \
+            INSTALL_MOD_PATH="${STAGE}" INSTALL_MOD_STRIP=1 modules_install
+
+          KVER=$(cat "${KOUT}/include/config/kernel.release")
+          INTREE_CNT=$(find "${STAGE}" -name '*.ko' | wc -l)
+          echo "Kernel release: ${KVER} | In-tree .ko count: ${INTREE_CNT}"
+
+          cp "${KOUT}/arch/arm64/boot/Image" "${DIST}/Image"
+          cp "${KOUT}/.config" "${DIST}/defconfig_used"
+          cp "${KOUT}/Module.symvers" "${DIST}/intree-Module.symvers"
+
+          {
+            echo "kver=${KVER}"
+            echo "intree_cnt=${INTREE_CNT}"
+            echo "short_sha=$(git -C "${KSRC}" rev-parse --short HEAD)"
+            echo "mod_sha=$(git -C "${WS}/kernel/xiaomi/socrates-modules" rev-parse --short HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 编译 6.18 解耦外置驱动模块 (KuryxCherry/mod)
+        id: extmods
+        env:
+          MODULES_MODE: ${{ inputs.modules_mode }}
+          ONLY_MODULES: ${{ inputs.only_modules }}
+          MODULES_REPO: ${{ inputs.modules_repo }}
+          MODULES_REF: ${{ inputs.modules_ref }}
+          KVER: ${{ steps.kernel.outputs.kver }}
+          SHORT_SHA: ${{ steps.kernel.outputs.short_sha }}
+          MOD_SHA: ${{ steps.kernel.outputs.mod_sha }}
+          INTREE_CNT: ${{ steps.kernel.outputs.intree_cnt }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          ws = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          ksrc = ws / "kernel/xiaomi/socrates"
+          kout = ws / "out/socrates-618"
+          ext = ws / "kernel/xiaomi/socrates-modules"
+          stage = ws / "out/modules_stage"
+          dist = ws / "dist"
+          logs_dir = dist / "extmod_logs"
+          logs_dir.mkdir(parents=True, exist_ok=True)
+
+          mode = os.environ["MODULES_MODE"]
+          only_raw = os.environ.get("ONLY_MODULES", "").strip()
+          only_set = set(x.strip() for x in only_raw.split(",") if x.strip()) if only_raw else None
+
+          vinc = ext / "include/vendor"
+          conf = ext / "configs/socrates_modules.conf"
+          assert vinc.is_dir(), f"Missing {vinc}"
+          assert conf.is_file(), f"Missing {conf}"
+
+          # Build combined symvers starting from compiled in-tree Module.symvers (non-vmlinux symbols)
+          all_sv = kout / "socrates-outtree-all.symvers"
+          by_sym = {}
+          intree_sv = kout / "Module.symvers"
+          if intree_sv.exists():
+              for line in intree_sv.read_text().splitlines():
+                  if "\tvmlinux\t" in line:
+                      continue
+                  parts = line.split("\t")
+                  if len(parts) >= 2:
+                      by_sym[parts[1]] = line
+          all_sv.write_text("\n".join(by_sym.values()) + ("\n" if by_sym else ""))
+
+          defs = [l.strip() for l in conf.read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
+          kcflags_str = "KCFLAGS=-Wno-unused-but-set-global " + " ".join(defs)
+
+          env = os.environ.copy()
+          env["PATH"] = f"{ws}/toolchain/ccache-bin:{ws}/toolchain/clang/bin:{env['PATH']}"
+          env["CCACHE_DIR"] = str(pathlib.Path.home() / ".cache/ccache")
+          jobs = os.cpu_count() or 4
+
+          base_make = [
+              "make", "-C", str(ksrc), f"O={kout}",
+              "ARCH=arm64", "LLVM=1", "LLVM_IAS=1", "CROSS_COMPILE=aarch64-linux-gnu-",
+              "CC=clang", "HOSTCC=clang", "HOSTCXX=clang++",
+              f"NOSTDINC_FLAGS=-nostdinc -I{vinc} -I{vinc}/uapi",
+              "HOSTCFLAGS=-Wno-unused-but-set-global",
+              kcflags_str,
+              f"-j{jobs}",
+          ]
+
+          mm = "qcom/opensource/mm-drivers"
+          secure = "qcom/opensource/securemsm-kernel"
+          touch = "qcom/opensource/touch-drivers"
+          display = "qcom/opensource/display-drivers"
+          gpu = "qcom/opensource/graphics-kernel"
+          audio = "qcom/opensource/audio-kernel"
+          ipa = "qcom/opensource/dataipa"
+          camera = "qcom/opensource/camera-kernel"
+          video = "qcom/opensource/video-driver"
+          eva = "qcom/opensource/eva-kernel"
+          wlan = "qcom/opensource/wlan/platform"
+          wifi = "qcom/opensource/wlan"
+          cld = f"{wifi}/qcacld-3.0"
+          bt = "qcom/opensource/bt-kernel"
+          rmnet = "qcom/opensource/datarmnet/core"
+
+          targets = [
+              ("pmic-haptics", "qcom/opensource/pmic-haptics", []),
+              ("mmrm", "qcom/opensource/mmrm-driver", [f"MMRM_ROOT={ext}/qcom/opensource/mmrm-driver"]),
+              ("smcinvoke", f"{secure}/smcinvoke", []),
+              ("qrng", f"{secure}/qrng", []),
+              ("crypto-qti", f"{secure}/crypto-qti", []),
+              ("tz_log", f"{secure}/tz_log", []),
+              ("hdcp", f"{secure}/hdcp", []),
+              ("nxp-nfc", "nxp/opensource/driver", []),
+              ("msm_ext_display", f"{mm}/msm_ext_display", [f"MSM_EXT_DISPLAY_ROOT={ext}/{mm}/"]),
+              ("sync_fence", f"{mm}/sync_fence", [f"SYNC_FENCE_ROOT={ext}/{mm}/"]),
+              ("hw_fence", f"{mm}/hw_fence", [f"MSM_HW_FENCE_ROOT={ext}/{mm}/"]),
+              ("display", f"{display}/msm", [f"DISPLAY_ROOT={ext}/{display}", f"KERNEL_SRC={ksrc}", "CONFIG_ARCH_KALAMA=y"]),
+              ("gpu", gpu, [f"KGSL_PATH={ext}/{gpu}", f"KERNEL_SRC={ksrc}", "CONFIG_ARCH_KALAMA=y", "CONFIG_QCOM_KGSL=m", "CONFIG_ARM_SMMU=y", "CONFIG_CORESIGHT="]),
+              ("audio", audio, [f"AUDIO_ROOT={ext}/{audio}", kcflags_str + f" -I{ext}/{audio}/include", "MODNAME=audio_dlkm", "BOARD_PLATFORM=kalama", "CONFIG_ARCH_KALAMA=y"]),
+              ("ipa", ipa, [f"DATAIPA_ROOT={ext}/{ipa}", "CONFIG_ARCH_KALAMA=y", "CONFIG_IPA3=m", "CONFIG_IPA3_MHI_PRIME_MANAGER=n"]),
+              ("camera", camera, [f"CAMERA_KERNEL_ROOT={ext}/{camera}", f"KERNEL_ROOT={ksrc}", f"KERNEL_SRC={ksrc}", "CONFIG_SPECTRA_CAMERA=m", "BOARD_PLATFORM=kalama", "MODNAME=camera"]),
+              ("video", video, [f"VIDEO_ROOT={ext}/{video}", "CONFIG_ARCH_KALAMA=y", "BOARD_PLATFORM=kalama"]),
+              ("eva", eva, [f"EVA_ROOT={ext}/{eva}", "CONFIG_ARCH_KALAMA=y", "BOARD_PLATFORM=kalama"]),
+              ("wlan", wlan, [
+                  f"WLAN_PLATFORM_ROOT={ext}/{wlan}", "CONFIG_CNSS_OUT_OF_TREE=y",
+                  "CONFIG_CNSS_GENL=m", "CONFIG_WCNSS_MEM_PRE_ALLOC=m", "CONFIG_CNSS_UTILS=m",
+                  "CONFIG_CNSS_QMI_SVC=m", "CONFIG_CNSS_PLAT_IPC_QMI_SVC=m",
+                  "CONFIG_CNSS2=m", "CONFIG_CNSS2_QMI=y", "CONFIG_PCI_MSM=y", "CONFIG_CNSS_HW_SECURE_DISABLE=y",
+              ]),
+              ("cld", cld, [
+                  "ANDROID_BUILD_TOP=", f"WLAN_PLATFORM_ROOT={ext}/{wlan}", f"WLAN_ROOT={ext}/{cld}",
+                  "WLAN_COMMON_ROOT=cmn", f"WLAN_COMMON_INC={ext}/{wifi}/qca-wifi-host-cmn",
+                  f"WLAN_FW_API={ext}/{wifi}/fw-api", "WLAN_PROFILE=kiwi_v2", "DYNAMIC_SINGLE_CHIP=kiwi_v2",
+                  "DEVNAME=kiwi_v2", "WLAN_CTRL_NAME=wlan", "CONFIG_QCA_CLD_WLAN=m", "CONFIG_BUS_AUTO_SUSPEND=y",
+                  "CONFIG_ARCH_KALAMA=y", "CONFIG_CNSS_OUT_OF_TREE=y", "CONFIG_CNSS2=m", "CONFIG_CNSS2_QMI=y", "CONFIG_PCI_MSM=y",
+                  "CONFIG_CNSS_UTILS=m", "CONFIG_CNSS_GENL=m", "CONFIG_WCNSS_MEM_PRE_ALLOC=m",
+                  "CONFIG_CNSS_QMI_SVC=m", "CONFIG_CNSS_PLAT_IPC_QMI_SVC=m", "CONFIG_CNSS_HW_SECURE_DISABLE=y",
+                  "BOARD_PLATFORM=kalama", "MODNAME=kiwi_v2",
+              ]),
+              ("bt", bt, [f"BT_ROOT={ext}/{bt}", "CONFIG_MSM_BT_POWER=m", "CONFIG_BTFM_SLIM=m", "CONFIG_SLIM_BTFM_CODEC=n", "CONFIG_I2C_RTC6226_QCA=m"]),
+              ("rmnet", rmnet, [f"RMNET_CORE_ROOT={ext}/{rmnet}", f"RMNET_CORE_INC_DIR={ext}/{rmnet}", "CONFIG_ARCH_KALAMA=y"]),
+              ("rmnet-aps", "qcom/opensource/datarmnet-ext/aps", ["CONFIG_ARCH_KALAMA=y", f"RMNET_CORE_INC_DIR={ext}/{rmnet}"]),
+              ("rmnet-offload", "qcom/opensource/datarmnet-ext/offload", ["CONFIG_ARCH_KALAMA=y", f"RMNET_CORE_INC_DIR={ext}/{rmnet}"]),
+              ("rmnet-perf", "qcom/opensource/datarmnet-ext/perf", ["CONFIG_ARCH_KALAMA=y", f"RMNET_CORE_INC_DIR={ext}/{rmnet}"]),
+              ("rmnet-perf_tether", "qcom/opensource/datarmnet-ext/perf_tether", ["CONFIG_ARCH_KALAMA=y", f"RMNET_CORE_INC_DIR={ext}/{rmnet}"]),
+              ("rmnet-sch", "qcom/opensource/datarmnet-ext/sch", ["CONFIG_ARCH_KALAMA=y", f"RMNET_CORE_INC_DIR={ext}/{rmnet}"]),
+              ("rmnet-shs", "qcom/opensource/datarmnet-ext/shs", ["CONFIG_ARCH_KALAMA=y", f"RMNET_CORE_INC_DIR={ext}/{rmnet}"]),
+              ("rmnet-wlan", "qcom/opensource/datarmnet-ext/wlan", ["CONFIG_ARCH_KALAMA=y", f"RMNET_CORE_INC_DIR={ext}/{rmnet}"]),
+              ("touch", touch, [
+                  f"TOUCH_ROOT={ext}/{touch}", "CONFIG_ARCH_KALAMA=y", "CONFIG_MSM_TOUCH=m",
+                  "CONFIG_QTS_ENABLE=y", "CONFIG_TOUCHSCREEN_GOODIX_BRL=y",
+                  "CONFIG_TOUCHSCREEN_GOODIX_BRL_MEIZU=n", "CONFIG_TOUCHSCREEN_NT36XXX_I2C=n",
+                  "CONFIG_TOUCHSCREEN_ATMEL_MXT=n", "CONFIG_TOUCHSCREEN_DUMMY=n",
+              ]),
+          ]
+
+          results = []
+          failed = []
+
+          for name, rel_path, extra_args in targets:
+              if only_set and name not in only_set and rel_path not in only_set:
+                  continue
+              m_dir = ext / rel_path
+              mo_dir = kout / "socrates-external" / rel_path
+              mo_dir.mkdir(parents=True, exist_ok=True)
+              cmd = base_make + [f"M={m_dir}", f"MO={mo_dir}", f"KBUILD_EXTRA_SYMBOLS={all_sv}"] + extra_args
+              print(f"================ [EXT-MOD] {name} ({rel_path}) ================", flush=True)
+              r = subprocess.run(cmd + ["modules"], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              if r.returncode == 0:
+                  r2 = subprocess.run(
+                      cmd + [f"INSTALL_MOD_PATH={stage}", "INSTALL_MOD_STRIP=1", "INSTALL_MOD_DIR=extra", "modules_install"],
+                      env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                  )
+                  if r2.returncode == 0:
+                      sv = mo_dir / "Module.symvers"
+                      if sv.exists() and sv.stat().st_size > 0:
+                          for line in sv.read_text().splitlines():
+                              parts = line.split("\t")
+                              if len(parts) >= 2:
+                                  by_sym[parts[1]] = line
+                          all_sv.write_text("\n".join(by_sym.values()) + "\n")
+                      kos = sorted(p.name for p in mo_dir.rglob("*.ko"))
+                      results.append((name, "PASS", len(kos), ", ".join(kos[:6])))
+                      print(f"[PASS] {name}: {len(kos)} .ko ({', '.join(kos[:6])})", flush=True)
+                      continue
+                  err_out = r2.stdout
+              else:
+                  err_out = r.stdout
+
+              log_path = logs_dir / f"{name}.log"
+              log_path.write_text(err_out, encoding="utf-8")
+              tail_lines = err_out.splitlines()[-35:]
+              print(f"[FAIL] {name} (saved {log_path.name}):\n" + "\n".join(tail_lines), flush=True)
+              err_hint = next((l.strip() for l in err_out.splitlines() if "error:" in l or "ERROR:" in l), "see log")
+              results.append((name, "FAIL", 0, err_hint[:140]))
+              failed.append(name)
+              if mode == "strict":
+                  break
+
+          for kv in stage.rglob("kiwi_v2.ko"):
+              kv.rename(kv.with_name("qca_cld3_kiwi_v2.ko"))
+
+          total_kos = len(list(stage.rglob("*.ko")))
+          report = [
+              f"## socrates Linux 6.18 Build Matrix ({mode} mode)",
+              "",
+              f"- Kernel Release: `{os.environ['KVER']}` (`{os.environ['SHORT_SHA']}`)",
+              f"- Modules Ref: `{os.environ['MODULES_REPO']}@{os.environ['MODULES_REF']}` (`{os.environ['MOD_SHA']}`)",
+              f"- In-tree `.ko`: `{os.environ['INTREE_CNT']}` | Total staged `.ko`: `{total_kos}`",
+              f"- Out-of-tree targets: `{len(results) - len(failed)}/{len(results)}` PASS (`{len(failed)}` FAIL)",
+              "",
+              "| Target | Status | `.ko` | Notes |",
+              "| :--- | :--- | ---: | :--- |",
+          ]
+          for name, st, cnt, note in results:
+              safe_note = note.replace("|", "\\|")
+              report.append(f"| `{name}` | `{st}` | {cnt} | `{safe_note}` |")
+
+          report_txt = "\n".join(report) + "\n"
+          (dist / "module_matrix.md").write_text(report_txt, encoding="utf-8")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(report_txt)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"passed={len(results) - len(failed)}\n")
+              fh.write(f"failed={len(failed)}\n")
+              fh.write(f"total_kos={total_kos}\n")
+
+          if failed and mode == "strict":
+              sys.exit(1)
+          PY
+          ccache -s | tee "${{ github.workspace }}/dist/ccache_stats.txt"
+
+      - name: 上传构建产物与外置模块审计日志
+        uses: actions/upload-artifact@v4
+        with:
+          name: socrates-618-${{ inputs.lto_mode }}-${{ steps.kernel.outputs.short_sha }}
+          path: ${{ github.workspace }}/dist/*
+          retention-days: 14
