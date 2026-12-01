@@ -1,0 +1,302 @@
+name: Port Kalama 6.18 SoC Layer onto ACK 6.18-lts
+
+on:
+  workflow_dispatch:
+    inputs:
+      push_result:
+        description: "无冲突且 Kconfig 校验通过后自动提交并推送到 socrates-6.18"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  port-kalama:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: 安装基础工具与 Kconfig 校验依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison flex gcc libelf-dev libssl-dev make python3
+
+      - name: 检出 socrates-6.18 主内核仓
+        uses: actions/checkout@v4
+        with:
+          ref: socrates-6.18
+          fetch-depth: 1
+
+      - name: 提取并三方合并纯高通 SM8550 (Kalama) 6.18 平台层（剔除无关机型代码）
+        id: port
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          UPSTREAM_KALAMA_REPO = "https://github.com/baizhi958216/android_kernel_meizu_m2391.git"
+          UPSTREAM_KALAMA_BRANCH = "oss/lineage-24.0-6.18"
+          UPSTREAM_ACK_BASE = "baeb1120bb3c99e73be04bdf49483f3bec6412fb"
+          UPSTREAM_KALAMA_HEAD = "d3fdffbf59f5b1116307123362abed59e083ec74"
+          UPSTREAM_QCOM_SCM_CLEAN = "ad861353ba9ee1f1d566f3b78b771d871e6bda88"
+
+          UPSTREAM_FIX_REPO = "https://github.com/meizu20-m2381/android_kernel_meizu_m2381.git"
+          UPSTREAM_FIX_BRANCH = "oss/lineage-24.0-6.18"
+          FIX_COMMITS = [
+              ("b9e172d14497869491a96659f9c569787c315a70", "775d00b88f3c117d186fce6da2adb860f907ef68", "serial: qcom-geni: assert RFR_READY and reverse wake IRQ on HS runtime suspend"),
+              ("775d00b88f3c117d186fce6da2adb860f907ef68", "8bc047fe6e5b947c1e129c846e3cd47a8a5baafe", "thermal: complete 6.18 SPMI ADC5/TM5 thermal polling fixes"),
+          ]
+
+          EXCLUDED_EXACT = {
+              "Android.bp",
+              "BoardConfigKernel.mk",
+              "arch/arm64/boot/dts/Makefile",
+              "arch/arm64/configs/m2391.config",
+              "Documentation/devicetree/bindings/firmware/qcom,scm.yaml",
+              "drivers/soc/qcom/mz_info.c",
+          }
+          EXCLUDED_PREFIXES = (
+              "arch/arm64/boot/dts/meizu/",
+              "drivers/block/zram/",
+          )
+          EXCLUDED_RE = re.compile(r"(meizu|m2391|m2381|mz_|smartswap)", re.IGNORECASE)
+
+          def run(cmd, check=True, capture=True):
+              r = subprocess.run(cmd, check=False, text=True, capture_output=capture)
+              if check and r.returncode != 0:
+                  sys.stderr.write(f"CMD FAILED ({r.returncode}): {' '.join(cmd)}\n{r.stderr}\n")
+                  sys.exit(r.returncode)
+              return r
+
+          def git_show_bytes(rev, path):
+              r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True)
+              if r.returncode != 0:
+                  return None
+              return r.stdout
+
+          print("==> Fetching Kalama 6.18 reference commits (shallow depth=6)...")
+          run(["git", "fetch", "--no-tags", "--depth=6", UPSTREAM_KALAMA_REPO, UPSTREAM_KALAMA_BRANCH], capture=False)
+          for sha in (UPSTREAM_ACK_BASE, UPSTREAM_KALAMA_HEAD, UPSTREAM_QCOM_SCM_CLEAN):
+              run(["git", "cat-file", "-e", f"{sha}^{{commit}}"])
+
+          print("==> Fetching two generic Kalama 6.18 fixes (shallow depth=4)...")
+          run(["git", "fetch", "--no-tags", "--depth=4", UPSTREAM_FIX_REPO, UPSTREAM_FIX_BRANCH], capture=False)
+          for base_sha, tip_sha, _ in FIX_COMMITS:
+              run(["git", "cat-file", "-e", f"{base_sha}^{{commit}}"])
+              run(["git", "cat-file", "-e", f"{tip_sha}^{{commit}}"])
+
+          diff_out = run(["git", "diff", "--name-status", "--no-renames", UPSTREAM_ACK_BASE, UPSTREAM_KALAMA_HEAD]).stdout
+          entries = []
+          excluded = []
+          for line in diff_out.splitlines():
+              if not line.strip():
+                  continue
+              status, path = line.split("\t", 1)
+              if path in EXCLUDED_EXACT or path.startswith(EXCLUDED_PREFIXES) or EXCLUDED_RE.search(path):
+                  excluded.append((status, path))
+                  continue
+              entries.append((status, path))
+
+          print(f"Total changed paths in Kalama 6.18 diff: {len(entries) + len(excluded)}")
+          print(f"Included Kalama SoC paths: {len(entries)} | Excluded device-specific paths: {len(excluded)}")
+
+          added_cnt = 0
+          modified_cnt = 0
+          deleted_cnt = 0
+          conflicts = []
+
+          with tempfile.TemporaryDirectory() as td:
+              tdp = pathlib.Path(td)
+              for status, path in entries:
+                  dst = pathlib.Path(path)
+                  theirs_rev = UPSTREAM_QCOM_SCM_CLEAN if path in ("drivers/firmware/qcom/qcom_scm.c", "drivers/firmware/qcom/qcom_scm.h") else UPSTREAM_KALAMA_HEAD
+
+                  if status == "A":
+                      data = git_show_bytes(theirs_rev, path)
+                      assert data is not None, f"Missing added file {theirs_rev}:{path}"
+                      if dst.exists():
+                          # File also added independently in 6.18.39..6.18.65: 3-way merge against empty base
+                          b_file = tdp / "base"
+                          t_file = tdp / "theirs"
+                          b_file.write_bytes(b"")
+                          t_file.write_bytes(data)
+                          r = subprocess.run(["git", "merge-file", "-L", "ACK-6.18.65", "-L", "empty", "-L", "Kalama-6.18", str(dst), str(b_file), str(t_file)])
+                          if r.returncode != 0:
+                              conflicts.append((path, f"both-added conflict (rc={r.returncode})"))
+                      else:
+                          dst.parent.mkdir(parents=True, exist_ok=True)
+                          dst.write_bytes(data)
+                          mode_line = run(["git", "ls-tree", theirs_rev, "--", path]).stdout.strip()
+                          if mode_line.startswith("100755"):
+                              dst.chmod(0o755)
+                      added_cnt += 1
+                  elif status == "M":
+                      base_data = git_show_bytes(UPSTREAM_ACK_BASE, path)
+                      theirs_data = git_show_bytes(theirs_rev, path)
+                      if base_data is None or theirs_data is None:
+                          conflicts.append((path, "missing base or theirs blob"))
+                          continue
+                      if base_data == theirs_data:
+                          continue
+                      if not dst.exists():
+                          conflicts.append((path, "deleted in ACK-6.18.65"))
+                          continue
+                      b_file = tdp / "base"
+                      t_file = tdp / "theirs"
+                      b_file.write_bytes(base_data)
+                      t_file.write_bytes(theirs_data)
+                      r = subprocess.run(["git", "merge-file", "-L", "ACK-6.18.65", "-L", "ACK-6.18.39-base", "-L", "Kalama-6.18", str(dst), str(b_file), str(t_file)])
+                      if r.returncode != 0:
+                          conflicts.append((path, f"3-way merge conflict (rc={r.returncode})"))
+                      modified_cnt += 1
+                  elif status == "D":
+                      if dst.exists():
+                          dst.unlink()
+                          deleted_cnt += 1
+
+              # Apply the two generic Kalama fixes (GENI HS UART suspend + SPMI ADC5/TM5 polling)
+              for base_sha, tip_sha, desc in FIX_COMMITS:
+                  fix_files = run(["git", "diff", "--name-only", base_sha, tip_sha]).stdout.splitlines()
+                  for path in fix_files:
+                      if not path.strip():
+                          continue
+                      dst = pathlib.Path(path)
+                      b_data = git_show_bytes(base_sha, path)
+                      t_data = git_show_bytes(tip_sha, path)
+                      if b_data is None or t_data is None or not dst.exists():
+                          conflicts.append((path, f"fix apply missing file: {desc}"))
+                          continue
+                      b_file = tdp / "fix_base"
+                      t_file = tdp / "fix_theirs"
+                      b_file.write_bytes(b_data)
+                      t_file.write_bytes(t_data)
+                      r = subprocess.run(["git", "merge-file", "-L", "socrates-6.18", "-L", "fix-base", "-L", "fix-tip", str(dst), str(b_file), str(t_file)])
+                      if r.returncode != 0:
+                          conflicts.append((path, f"fix conflict ({desc}, rc={r.returncode})"))
+
+          # Remove MEIZU_DEVICE_INFO Kconfig & Makefile entries from drivers/soc/qcom/
+          qcom_kconfig = pathlib.Path("drivers/soc/qcom/Kconfig")
+          if qcom_kconfig.exists():
+              txt = qcom_kconfig.read_text(encoding="utf-8")
+              cleaned = re.sub(r"\n?config MEIZU_DEVICE_INFO\b.*?(?=\nconfig |\nmenu |\nendmenu|\Z)", "\n", txt, flags=re.S)
+              if cleaned != txt:
+                  qcom_kconfig.write_text(cleaned, encoding="utf-8")
+                  print("Cleaned CONFIG_MEIZU_DEVICE_INFO block from drivers/soc/qcom/Kconfig")
+
+          qcom_makefile = pathlib.Path("drivers/soc/qcom/Makefile")
+          if qcom_makefile.exists():
+              lines = qcom_makefile.read_text(encoding="utf-8").splitlines(True)
+              cleaned_lines = [l for l in lines if "MEIZU_DEVICE_INFO" not in l and "mz_info" not in l]
+              if len(cleaned_lines) != len(lines):
+                  qcom_makefile.write_text("".join(cleaned_lines), encoding="utf-8")
+                  print("Cleaned mz_info.o line from drivers/soc/qcom/Makefile")
+
+          # Audit remaining references in changed files
+          changed_files = [p for _, p in entries if pathlib.Path(p).exists()]
+          lingering = []
+          for p in changed_files:
+              try:
+                  content = pathlib.Path(p).read_text(encoding="utf-8", errors="ignore")
+              except OSError:
+                  continue
+              hits = [i + 1 for i, l in enumerate(content.splitlines()) if re.search(r"\b(meizu|m2391|m2381|mz_info)\b", l, re.IGNORECASE)]
+              if hits:
+                  lingering.append((p, len(hits), hits[:5]))
+
+          summary_lines = [
+              "## Kalama 6.18 SoC Platform Port Audit",
+              "",
+              f"- Target ACK base: `c22205f6c5bc` (Linux 6.18.65)",
+              f"- Kalama reference diff: `{UPSTREAM_ACK_BASE[:12]}..{UPSTREAM_KALAMA_HEAD[:12]}`",
+              f"- Added files: `{added_cnt}` | Modified files: `{modified_cnt}` | Deleted files: `{deleted_cnt}`",
+              f"- Excluded device-specific paths: `{len(excluded)}`",
+              f"- 3-way merge conflicts: `{len(conflicts)}`",
+              "",
+          ]
+          if conflicts:
+              summary_lines.append("### Merge Conflicts (must resolve before push)")
+              summary_lines.append("```text")
+              conflict_dump = []
+              for p, reason in conflicts:
+                  summary_lines.append(f"{p}: {reason}")
+                  conflict_dump.append(f"===== CONFLICT: {p} ({reason}) =====")
+                  if pathlib.Path(p).exists():
+                      lines = pathlib.Path(p).read_text(encoding="utf-8", errors="ignore").splitlines()
+                      for idx, line in enumerate(lines):
+                          if line.startswith("<<<<<<<") or line.startswith("=======") or line.startswith(">>>>>>>"):
+                              lo = max(0, idx - 5)
+                              hi = min(len(lines), idx + 8)
+                              conflict_dump.append(f"--- lines {lo+1}..{hi} ---")
+                              conflict_dump.extend(f"{k+1}: {lines[k]}" for k in range(lo, hi))
+              summary_lines.append("```")
+              pathlib.Path("kalama_port_conflicts.txt").write_text("\n".join(conflict_dump) + "\n", encoding="utf-8")
+          if lingering:
+              summary_lines.append("### Remaining text mentions in ported files (audit)")
+              summary_lines.append("```text")
+              for p, cnt, sample in lingering:
+                  summary_lines.append(f"{p}: {cnt} matches (lines {sample})")
+              summary_lines.append("```")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("\n".join(summary_lines) + "\n")
+          print("\n".join(summary_lines))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"conflicts={len(conflicts)}\n")
+              fh.write(f"added={added_cnt}\n")
+              fh.write(f"modified={modified_cnt}\n")
+          PY
+
+      - name: 上传冲突细节（如存在冲突）
+        if: steps.port.outputs.conflicts != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kalama-port-conflicts
+          path: kalama_port_conflicts.txt
+          retention-days: 7
+
+      - name: 存在合并冲突时中止推送
+        if: steps.port.outputs.conflicts != '0'
+        run: |
+          echo "Detected ${{ steps.port.outputs.conflicts }} merge conflicts against ACK 6.18.65."
+          head -n 160 kalama_port_conflicts.txt || true
+          exit 1
+
+      - name: 校验 socrates_618.config Kconfig 解析完整性
+        run: |
+          set -euo pipefail
+          test -f arch/arm64/configs/socrates_618.config
+          make ARCH=arm64 O=out_kconfig gki_defconfig socrates_618.config
+          echo "=== Key socrates_618.config options verified ==="
+          grep -E '^(CONFIG_LOCALVERSION|CONFIG_KALAMA_GCC|CONFIG_PINCTRL_KALAMA|CONFIG_INTERCONNECT_QCOM_SM8550|CONFIG_SCHED_WALT|CONFIG_CPU_IDLE_GOV_QCOM_LPM|CONFIG_QCOM_DCVS|CONFIG_QCOM_SPMI_ADC5_GEN3|CONFIG_IR_SPI|CONFIG_MTD_OOPS|CONFIG_QCOM_WCD_USBSS_I2C|CONFIG_MEIZU_DEVICE_INFO)' out_kconfig/.config || true
+          rm -rf out_kconfig
+
+      - name: 提交并推送 Kalama 6.18 平台层到 socrates-6.18
+        if: inputs.push_result == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "KuryxCherry"
+          git config user.email "2825996445@qq.com"
+          git add -A
+          git status --short | head -n 50
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "soc: qcom: kalama: port SM8550 platform drivers and WALT to ACK 6.18.65" \
+            -m "Port Qualcomm SM8550 (kalama) Linux 6.18 platform drivers, WALT scheduler, Gunyah Kalama drivers, DMA-buf/mem_buf/secure_buffer/IPC logging support, UFS/DWC3/SPMI/thermal/DCVS/SCMI drivers, and socrates_618.config onto pure Google ACK android17-6.18-lts (6.18.65, c22205f6c5bc)." \
+            -m "Upstream sources and attribution:
+          - Qualcomm SM8550 (kalama) 6.18 platform driver layer extracted via 3-way merge from baizhi958216/android_kernel_meizu_m2391 (branch oss/lineage-24.0-6.18, diff baeb1120bb3c..d3fdffbf59f5), derived from CodeLinaro/Qualcomm Linux Kalama open-source drivers and WALT scheduler.
+          - Generic Kalama GENI HS UART runtime suspend fix (775d00b88f3c) and SPMI ADC5/TM5 thermal polling fix (8bc047fe6e5b) ported from meizu20-m2381/android_kernel_meizu_m2381 (branch oss/lineage-24.0-6.18).
+          - All unrelated board DTS/DTBOs, board configs, device info modules, zram smartswap changes, and board-specific SCM quirks are excluded."
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push origin HEAD:refs/heads/socrates-6.18
+          echo "Pushed new HEAD: $(git rev-parse HEAD)"
