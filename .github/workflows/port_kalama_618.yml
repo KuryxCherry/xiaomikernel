@@ -515,7 +515,7 @@ jobs:
           git config user.name "KuryxCherry"
           git config user.email "2825996445@qq.com"
           git add -A
-          git status --short | head -n 50
+          git status --short | sed -n '1,50p'
           if git diff --cached --quiet; then
             echo "No changes to commit."
             exit 0
@@ -526,6 +526,7 @@ jobs:
           - Qualcomm SM8550 (kalama) 6.18 platform driver layer extracted via 3-way merge from baizhi958216/android_kernel_meizu_m2391 (branch oss/lineage-24.0-6.18, diff baeb1120bb3c..d3fdffbf59f5), derived from CodeLinaro/Qualcomm Linux Kalama open-source drivers and WALT scheduler.
           - Generic Kalama GENI HS UART runtime suspend fix (775d00b88f3c) and SPMI ADC5/TM5 thermal polling fix (8bc047fe6e5b) ported from meizu20-m2381/android_kernel_meizu_m2381 (branch oss/lineage-24.0-6.18).
           - All unrelated board DTS/DTBOs, board configs, device info modules, zram smartswap changes, and board-specific SCM quirks are excluded."
+          git config --local --unset-all http.https://github.com/.extraheader || true
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push origin HEAD:refs/heads/socrates-6.18
           echo "Pushed new HEAD: $(git rev-parse HEAD)"
