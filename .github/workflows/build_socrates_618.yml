@@ -102,19 +102,19 @@ jobs:
           mkdir -p "${{ github.workspace }}/toolchain/clang"
           curl -fSL "${{ env.CLANG_URL }}" | tar -xz -C "${{ github.workspace }}/toolchain/clang"
 
-      - name: 缓存 bindgen-cli 0.71.1
+      - name: 缓存 bindgen-cli 0.72.1
         id: bindgen-cache
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/bindgen
-          key: bindgen-cli-0.71.1-ubuntu-24.04
+          key: bindgen-cli-0.72.1-ubuntu-24.04
 
-      - name: 准备 Rust 1.91.1 与 bindgen-cli 0.71.1 (用于 CONFIG_ASHMEM)
+      - name: 准备 Rust 1.91.1 与 bindgen-cli 0.72.1 (用于 CONFIG_ASHMEM)
         run: |
-          rustup toolchain install "${{ env.RUST_VERSION }}" --profile minimal --component rust-src
+          rustup toolchain install "${{ env.RUST_VERSION }}" --profile minimal --component rust-src --component rustfmt
           rustup default "${{ env.RUST_VERSION }}"
           if [ ! -x "${HOME}/.cargo/bin/bindgen" ]; then
-            cargo install --locked bindgen-cli --version 0.71.1
+            cargo install --locked bindgen-cli --version 0.72.1
           fi
           rustc --version
           "${HOME}/.cargo/bin/bindgen" --version
