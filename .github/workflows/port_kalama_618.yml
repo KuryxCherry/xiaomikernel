@@ -65,6 +65,10 @@ jobs:
               "arch/arm64/boot/dts/meizu/",
               "drivers/block/zram/",
           )
+          RENAMED_KEEP = {
+              "drivers/thermal/qcom/Kconfig.m2391-sensors": "drivers/thermal/qcom/Kconfig.kalama-sensors",
+              "drivers/thermal/qcom/Makefile.m2391-sensors": "drivers/thermal/qcom/Makefile.kalama-sensors",
+          }
           EXCLUDED_RE = re.compile(r"(meizu|m2391|m2381|mz_|smartswap)", re.IGNORECASE)
 
           def run(cmd, check=True, capture=True):
@@ -79,6 +83,15 @@ jobs:
               if r.returncode != 0:
                   return None
               return r.stdout
+
+          def replace_exact(path_str, old, new, desc):
+              p = pathlib.Path(path_str)
+              txt = p.read_text(encoding="utf-8")
+              if old not in txt:
+                  sys.stderr.write(f"ERROR: expected block not found in {path_str} ({desc})\n")
+                  return False
+              p.write_text(txt.replace(old, new, 1), encoding="utf-8")
+              return True
 
           print("==> Fetching Kalama 6.18 reference commits (shallow depth=6)...")
           run(["git", "fetch", "--no-tags", "--depth=6", UPSTREAM_KALAMA_REPO, UPSTREAM_KALAMA_BRANCH], capture=False)
@@ -98,6 +111,9 @@ jobs:
               if not line.strip():
                   continue
               status, path = line.split("\t", 1)
+              if path in RENAMED_KEEP:
+                  entries.append((status, path))
+                  continue
               if path in EXCLUDED_EXACT or path.startswith(EXCLUDED_PREFIXES) or EXCLUDED_RE.search(path):
                   excluded.append((status, path))
                   continue
@@ -114,21 +130,21 @@ jobs:
           with tempfile.TemporaryDirectory() as td:
               tdp = pathlib.Path(td)
               for status, path in entries:
-                  dst = pathlib.Path(path)
+                  dst_path = RENAMED_KEEP.get(path, path)
+                  dst = pathlib.Path(dst_path)
                   theirs_rev = UPSTREAM_QCOM_SCM_CLEAN if path in ("drivers/firmware/qcom/qcom_scm.c", "drivers/firmware/qcom/qcom_scm.h") else UPSTREAM_KALAMA_HEAD
 
                   if status == "A":
                       data = git_show_bytes(theirs_rev, path)
                       assert data is not None, f"Missing added file {theirs_rev}:{path}"
                       if dst.exists():
-                          # File also added independently in 6.18.39..6.18.65: 3-way merge against empty base
                           b_file = tdp / "base"
                           t_file = tdp / "theirs"
                           b_file.write_bytes(b"")
                           t_file.write_bytes(data)
                           r = subprocess.run(["git", "merge-file", "-L", "ACK-6.18.65", "-L", "empty", "-L", "Kalama-6.18", str(dst), str(b_file), str(t_file)])
                           if r.returncode != 0:
-                              conflicts.append((path, f"both-added conflict (rc={r.returncode})"))
+                              conflicts.append((dst_path, f"both-added conflict (rc={r.returncode})"))
                       else:
                           dst.parent.mkdir(parents=True, exist_ok=True)
                           dst.write_bytes(data)
@@ -140,12 +156,12 @@ jobs:
                       base_data = git_show_bytes(UPSTREAM_ACK_BASE, path)
                       theirs_data = git_show_bytes(theirs_rev, path)
                       if base_data is None or theirs_data is None:
-                          conflicts.append((path, "missing base or theirs blob"))
+                          conflicts.append((dst_path, "missing base or theirs blob"))
                           continue
                       if base_data == theirs_data:
                           continue
                       if not dst.exists():
-                          conflicts.append((path, "deleted in ACK-6.18.65"))
+                          conflicts.append((dst_path, "deleted in ACK-6.18.65"))
                           continue
                       b_file = tdp / "base"
                       t_file = tdp / "theirs"
@@ -153,7 +169,7 @@ jobs:
                       t_file.write_bytes(theirs_data)
                       r = subprocess.run(["git", "merge-file", "-L", "ACK-6.18.65", "-L", "ACK-6.18.39-base", "-L", "Kalama-6.18", str(dst), str(b_file), str(t_file)])
                       if r.returncode != 0:
-                          conflicts.append((path, f"3-way merge conflict (rc={r.returncode})"))
+                          conflicts.append((dst_path, f"3-way merge conflict (rc={r.returncode})"))
                       modified_cnt += 1
                   elif status == "D":
                       if dst.exists():
@@ -179,6 +195,219 @@ jobs:
                       r = subprocess.run(["git", "merge-file", "-L", "socrates-6.18", "-L", "fix-base", "-L", "fix-tip", str(dst), str(b_file), str(t_file)])
                       if r.returncode != 0:
                           conflicts.append((path, f"fix conflict ({desc}, rc={r.returncode})"))
+
+          # Resolve the 10 verified 3-way merge conflicts between ACK 6.18.39 and ACK 6.18.65
+          resolved_ok = True
+
+          # 1. drivers/firmware/qcom/Makefile: keep both ACK-6.18.65 CFLAGS and Kalama SHMBRIDGE rules
+          resolved_ok &= replace_exact(
+              "drivers/firmware/qcom/Makefile",
+              "<<<<<<< ACK-6.18.65\nCFLAGS_qcom_scm-smc.o := -I$(src)\n=======\n# The SHM bridge allocator calls SCM to register its own shared buffers.\nifeq ($(CONFIG_QCOM_SCM):$(CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE),m:y)\nqcom-scm-objs += qcom_tzmem.o\nelse\n>>>>>>> Kalama-6.18",
+              "CFLAGS_qcom_scm-smc.o := -I$(src)\n# The SHM bridge allocator calls SCM to register its own shared buffers.\nifeq ($(CONFIG_QCOM_SCM):$(CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE),m:y)\nqcom-scm-objs += qcom_tzmem.o\nelse",
+              "firmware/qcom/Makefile",
+          )
+
+          # 2. drivers/i2c/busses/i2c-qcom-geni.c: keep Kalama hub fast-plus + ACK-6.18.65 req_freq/clk_idx
+          resolved_ok &= replace_exact(
+              "drivers/i2c/busses/i2c-qcom-geni.c",
+              "<<<<<<< ACK-6.18.65\n\t/*\n\t * Use 32 MHz only if already selected, otherwise use 19.2 MHz.\n\t * Preferring 32 MHz merely because DFS supports it breaks I2C\n\t * transfers on X1E80100 CRD.\n\t */\n\tif (clk_get_rate(gi2c->se.clk) == GENI_SE_CLK_32MHZ) {\n\t\treq_freq = GENI_SE_CLK_32MHZ;\n=======\n\tif (gi2c->kalama_hub && gi2c->clk_freq_out == I2C_MAX_FAST_MODE_PLUS_FREQ) {\n\t\tgi2c->clk_fld = &kalama_hub_fast_plus;\n\t\treturn 0;\n\t}\n\tif (clk_get_rate(gi2c->se.clk) == 32 * HZ_PER_MHZ)\n>>>>>>> Kalama-6.18",
+              "\tif (gi2c->kalama_hub && gi2c->clk_freq_out == I2C_MAX_FAST_MODE_PLUS_FREQ) {\n\t\tgi2c->clk_fld = &kalama_hub_fast_plus;\n\t\treturn 0;\n\t}\n\n\t/*\n\t * Use 32 MHz only if already selected, otherwise use 19.2 MHz.\n\t * Preferring 32 MHz merely because DFS supports it breaks I2C\n\t * transfers on X1E80100 CRD.\n\t */\n\tif (clk_get_rate(gi2c->se.clk) == GENI_SE_CLK_32MHZ) {\n\t\treq_freq = GENI_SE_CLK_32MHZ;",
+              "i2c-qcom-geni hunk1",
+          )
+          resolved_ok &= replace_exact(
+              "drivers/i2c/busses/i2c-qcom-geni.c",
+              "<<<<<<< ACK-6.18.65\n\twritel_relaxed(gi2c->clk_idx, gi2c->se.base + SE_GENI_CLK_SEL);\n=======\n\tif (!gi2c->kalama_hub)\n\t\twritel_relaxed(0, gi2c->se.base + SE_GENI_CLK_SEL);\n>>>>>>> Kalama-6.18",
+              "\tif (!gi2c->kalama_hub)\n\t\twritel_relaxed(gi2c->clk_idx, gi2c->se.base + SE_GENI_CLK_SEL);",
+              "i2c-qcom-geni hunk2",
+          )
+
+          # 3. drivers/phy/qualcomm/phy-qcom-qmp-combo.c: keep pcs_misc inside else + hybrid vreg_init
+          resolved_ok &= replace_exact(
+              "drivers/phy/qualcomm/phy-qcom-qmp-combo.c",
+              "<<<<<<< ACK-6.18.65\n\tqmp_configure(qmp->dev, pcs, cfg->pcs_tbl, cfg->pcs_tbl_num);\n\tqmp_configure(qmp->dev, qmp->pcs_misc, cfg->pcs_misc_tbl, cfg->pcs_misc_tbl_num);\n\n=======\n\t\tqmp_configure(qmp->dev, pcs, cfg->pcs_tbl, cfg->pcs_tbl_num);\n>>>>>>> Kalama-6.18",
+              "\t\tqmp_configure(qmp->dev, pcs, cfg->pcs_tbl, cfg->pcs_tbl_num);\n\t\tqmp_configure(qmp->dev, qmp->pcs_misc, cfg->pcs_misc_tbl, cfg->pcs_misc_tbl_num);",
+              "phy-qcom-qmp-combo hunk1",
+          )
+          qmp_p = pathlib.Path("drivers/phy/qualcomm/phy-qcom-qmp-combo.c")
+          qmp_txt = qmp_p.read_text(encoding="utf-8")
+          qmp_h2 = re.compile(r"<<<<<<< ACK-6\.18\.65\n=======\nstatic int qmp_combo_vreg_init\(struct qmp_combo \*qmp\).*?>>>>>>> Kalama-6\.18\n", re.S)
+          qmp_vreg_replacement = """static int qmp_combo_vreg_init(struct qmp_combo *qmp)
+          {
+          \tconst struct qmp_phy_cfg *cfg = qmp->cfg;
+          \tstruct device *dev = qmp->dev;
+          \tint ret;
+
+          \tif (qmp->kalama) {
+          \t\tu32 load;
+
+          \t\tqmp->vregs = devm_kcalloc(dev, 3, sizeof(*qmp->vregs), GFP_KERNEL);
+          \t\tif (!qmp->vregs)
+          \t\t\treturn -ENOMEM;
+          \t\tret = device_property_read_u32_array(dev, "qcom,vdd-voltage-level",
+          \t\t\t\t\t\t     qmp->vdd_levels, 3);
+          \t\tif (ret || qmp->vdd_levels[0] > qmp->vdd_levels[1] ||
+          \t\t    qmp->vdd_levels[1] > qmp->vdd_levels[2])
+          \t\t\treturn -EINVAL;
+          \t\tret = device_property_read_u32(dev, "qcom,vdd-max-load-uA", &load);
+          \t\tif (ret)
+          \t\t\treturn ret;
+          \t\tqmp->vregs[0].supply = "vdd";
+          \t\tqmp->vregs[0].init_load_uA = load;
+          \t\tqmp->vregs[1].supply = "core";
+          \t\tqmp->vregs[1].init_load_uA = 30000;
+          \t\tqmp->vregs[2].supply = "usb3_dp_phy_gdsc";
+          \t\treturn devm_regulator_bulk_get(dev, 3, qmp->vregs);
+          \t}
+
+          \treturn devm_regulator_bulk_get_const(dev, cfg->num_vregs,
+          \t\t\t\t\t     cfg->vreg_list, &qmp->vregs);
+          }
+
+          """
+          qmp_vreg_replacement = "\n".join(line[10:] if line.startswith("          ") else line for line in qmp_vreg_replacement.splitlines()) + "\n"
+          if not qmp_h2.search(qmp_txt):
+              sys.stderr.write("ERROR: qmp_combo_vreg_init conflict marker not found\n")
+              resolved_ok = False
+          else:
+              qmp_txt = qmp_h2.sub(qmp_vreg_replacement, qmp_txt, count=1)
+              old_probe_vreg = "\tret = devm_regulator_bulk_get_const(dev, qmp->cfg->num_vregs,\n\t\t\t\t\tqmp->cfg->vreg_list, &qmp->vregs);"
+              if old_probe_vreg in qmp_txt:
+                  qmp_txt = qmp_txt.replace(old_probe_vreg, "\tret = qmp_combo_vreg_init(qmp);", 1)
+              qmp_p.write_text(qmp_txt, encoding="utf-8")
+
+          # 4. drivers/remoteproc/qcom_q6v5_pas.c: keep Kalama crypto_path BW release on both success and error paths
+          resolved_ok &= replace_exact(
+              "drivers/remoteproc/qcom_q6v5_pas.c",
+              "<<<<<<< ACK-6.18.65\n\t\tif (ret) {\n\t\t\tqcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);\n\t\t\tgoto release_dtb_firmware;\n\t\t}\n=======\n\t\tif (ret)\n\t\t\tqcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);\n\t\tgoto release_bw;\n>>>>>>> Kalama-6.18",
+              "\t\tif (ret)\n\t\t\tqcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);\n\t\tgoto release_bw;",
+              "qcom_q6v5_pas hunk1",
+          )
+          resolved_ok &= replace_exact(
+              "drivers/remoteproc/qcom_q6v5_pas.c",
+              "<<<<<<< ACK-6.18.65\n=======\nrelease_bw:\n\ticc_set_bw(pas->crypto_path, 0, 0);\n\n>>>>>>> Kalama-6.18",
+              "release_bw:\n\ticc_set_bw(pas->crypto_path, 0, 0);\n",
+              "qcom_q6v5_pas hunk2",
+          )
+
+          # 5. drivers/slimbus/messaging.c: drop redundant ACK-6.18.65 assignment (already set on line 194)
+          resolved_ok &= replace_exact(
+              "drivers/slimbus/messaging.c",
+              "<<<<<<< ACK-6.18.65\n\n\t\tif (!txn->msg->comp)\n\t\t\ttxn->comp = &done;\n=======\n>>>>>>> Kalama-6.18\n",
+              "",
+              "slimbus/messaging.c",
+          )
+
+          # 6. drivers/soc/qcom/rpmh-rsc.c: use ACK-6.18.65 cpu_pm_unregister + Kalama multi-DRV probe
+          resolved_ok &= replace_exact(
+              "drivers/soc/qcom/rpmh-rsc.c",
+              "<<<<<<< ACK-6.18.65\n\t\t\tif (ret)\n\t\t\t\treturn ret;\n\n\t\t\tret = devm_add_action_or_reset(&pdev->dev,\n\t\t\t\t\t\t       rpmh_rsc_cpu_pm_unregister,\n\t\t\t\t\t\t       &drv->rsc_pm);\n\t\t\tif (ret)\n\t\t\t\treturn ret;\n=======\n\t\t\tif (!ret)\n\t\t\t\tret = devm_add_action_or_reset(&pdev->dev,\n\t\t\t\t\t\trpmh_remove_cpu_notifier, &drv->rsc_pm);\n>>>>>>> Kalama-6.18",
+              "\t\t\tif (!ret)\n\t\t\t\tret = devm_add_action_or_reset(&pdev->dev,\n\t\t\t\t\t\trpmh_rsc_cpu_pm_unregister, &drv->rsc_pm);",
+              "rpmh-rsc hunk1",
+          )
+          rpmh_p = pathlib.Path("drivers/soc/qcom/rpmh-rsc.c")
+          rpmh_txt = rpmh_p.read_text(encoding="utf-8")
+          rpmh_txt = rpmh_txt.replace(
+              "static void rpmh_remove_cpu_notifier(void *data)\n{\n\tcpu_pm_unregister_notifier(data);\n}\n\n",
+              "",
+              1,
+          )
+          rpmh_h2 = re.compile(r"<<<<<<< ACK-6\.18\.65\n\treturn devm_of_platform_populate\(&pdev->dev\);\n=======\n(.*?)>>>>>>> Kalama-6\.18\n", re.S)
+          if not rpmh_h2.search(rpmh_txt):
+              sys.stderr.write("ERROR: rpmh-rsc hunk2 not found\n")
+              resolved_ok = False
+          else:
+              rpmh_txt = rpmh_h2.sub(r"\1", rpmh_txt, count=1)
+              rpmh_p.write_text(rpmh_txt, encoding="utf-8")
+
+          # 7. drivers/tty/serial/qcom_geni_serial.c: keep both ACK-6.18.65 fixes and Kalama/m2381 HS UART support
+          resolved_ok &= replace_exact(
+              "drivers/tty/serial/qcom_geni_serial.c",
+              "<<<<<<< ACK-6.18.65\nstatic void qcom_geni_serial_stop_tx_dma(struct uart_port *uport);\n=======\nstatic int qcom_geni_serial_get_vote(struct qcom_geni_serial_port *port);\nstatic void qcom_geni_serial_put_vote(struct qcom_geni_serial_port *port);\n>>>>>>> Kalama-6.18",
+              "static void qcom_geni_serial_stop_tx_dma(struct uart_port *uport);\nstatic int qcom_geni_serial_get_vote(struct qcom_geni_serial_port *port);\nstatic void qcom_geni_serial_put_vote(struct qcom_geni_serial_port *port);",
+              "qcom_geni_serial hunk1",
+          )
+          resolved_ok &= replace_exact(
+              "drivers/tty/serial/qcom_geni_serial.c",
+              "<<<<<<< ACK-6.18.65\n\tif (qcom_geni_serial_main_active(uport))\n\t\t__qcom_geni_serial_cancel_tx_cmd(uport);\n=======\n\tif (qcom_geni_serial_asleep(uport))\n\t\treturn;\n\n\tif (!qcom_geni_serial_main_active(uport))\n\t\treturn;\n>>>>>>> Kalama-6.18",
+              "\tif (qcom_geni_serial_asleep(uport))\n\t\treturn;\n\n\tif (qcom_geni_serial_main_active(uport))\n\t\t__qcom_geni_serial_cancel_tx_cmd(uport);",
+              "qcom_geni_serial hunk2",
+          )
+          geni_p = pathlib.Path("drivers/tty/serial/qcom_geni_serial.c")
+          geni_txt = geni_p.read_text(encoding="utf-8")
+          geni_h3 = re.compile(r"<<<<<<< ACK-6\.18\.65\n(.*?)=======\n(.*?)>>>>>>> Kalama-6\.18\n", re.S)
+          if not geni_h3.search(geni_txt):
+              sys.stderr.write("ERROR: qcom_geni_serial hunk3 not found\n")
+              resolved_ok = False
+          else:
+              geni_txt = geni_h3.sub(r"\1\2", geni_txt, count=1)
+              geni_p.write_text(geni_txt, encoding="utf-8")
+
+          # 8. drivers/usb/typec/ucsi/ucsi_glink.c: keep ACK-6.18.65 safe work-sync/unregister + Kalama port1 audio cleanup
+          resolved_ok &= replace_exact(
+              "drivers/usb/typec/ucsi/ucsi_glink.c",
+              "<<<<<<< ACK-6.18.65\n\t/* Callbacks can queue work until devres releases the client */\n\tdisable_work_sync(&ucsi->notify_work);\n\tdisable_work_sync(&ucsi->register_work);\n\n\t/* register_work may have unregistered the instance already */\n\tif (ucsi->ucsi_registered) {\n\t\tucsi->ucsi_registered = false;\n\t\tucsi_unregister(ucsi->ucsi);\n\t}\n=======\n\t/* Unregister first to stop having read & writes */\n\tucsi_unregister(ucsi->ucsi);\n\tpmic_glink_set_port1_audio(ucsi, false);\n>>>>>>> Kalama-6.18",
+              "\t/* Callbacks can queue work until devres releases the client */\n\tdisable_work_sync(&ucsi->notify_work);\n\tdisable_work_sync(&ucsi->register_work);\n\n\t/* register_work may have unregistered the instance already */\n\tif (ucsi->ucsi_registered) {\n\t\tucsi->ucsi_registered = false;\n\t\tucsi_unregister(ucsi->ucsi);\n\t}\n\tpmic_glink_set_port1_audio(ucsi, false);",
+              "ucsi_glink.c",
+          )
+
+          # 9. include/linux/firmware/qcom/qcom_scm.h: keep adsp_heap_protect + ACK-6.18.65 pas_id names
+          resolved_ok &= replace_exact(
+              "include/linux/firmware/qcom/qcom_scm.h",
+              "<<<<<<< ACK-6.18.65\nint qcom_scm_pas_mem_setup(u32 pas_id, phys_addr_t addr, phys_addr_t size);\nint qcom_scm_pas_auth_and_reset(u32 pas_id);\nint qcom_scm_pas_shutdown(u32 pas_id);\nbool qcom_scm_pas_supported(u32 pas_id);\n=======\nint qcom_scm_adsp_heap_protect(phys_addr_t addr, size_t size, const u8 *release_key);\nint qcom_scm_pas_mem_setup(u32 peripheral, phys_addr_t addr, phys_addr_t size);\nint qcom_scm_pas_auth_and_reset(u32 peripheral);\nint qcom_scm_pas_shutdown(u32 peripheral);\nbool qcom_scm_pas_supported(u32 peripheral);\n>>>>>>> Kalama-6.18",
+              "int qcom_scm_adsp_heap_protect(phys_addr_t addr, size_t size, const u8 *release_key);\nint qcom_scm_pas_mem_setup(u32 pas_id, phys_addr_t addr, phys_addr_t size);\nint qcom_scm_pas_auth_and_reset(u32 pas_id);\nint qcom_scm_pas_shutdown(u32 pas_id);\nbool qcom_scm_pas_supported(u32 pas_id);",
+              "qcom_scm.h",
+          )
+
+          # 10. sound/usb/qcom/qc_audio_offload.c: take Kalama devm_kzalloc + dual aux/platform start/stop implementation
+          qca_p = pathlib.Path("sound/usb/qcom/qc_audio_offload.c")
+          qca_txt = qca_p.read_text(encoding="utf-8")
+          qca_pat = re.compile(r"<<<<<<< ACK-6\.18\.65\n.*?=======\n(.*?)>>>>>>> Kalama-6\.18\n", re.S)
+          qca_new, qca_n = qca_pat.subn(r"\1", qca_txt)
+          if qca_n != 3:
+              sys.stderr.write(f"ERROR: expected 3 conflict hunks in qc_audio_offload.c, got {qca_n}\n")
+              resolved_ok = False
+          else:
+              qca_p.write_text(qca_new, encoding="utf-8")
+
+          # Rename thermal sensor includes and remove board-specific DT checks from pmic_glink & dwc3
+          resolved_ok &= replace_exact(
+              "drivers/thermal/qcom/Kconfig",
+              'source "drivers/thermal/qcom/Kconfig.m2391-sensors"',
+              'source "drivers/thermal/qcom/Kconfig.kalama-sensors"',
+              "thermal/qcom/Kconfig rename",
+          )
+          resolved_ok &= replace_exact(
+              "drivers/thermal/qcom/Makefile",
+              "include $(srctree)/drivers/thermal/qcom/Makefile.m2391-sensors",
+              "include $(srctree)/drivers/thermal/qcom/Makefile.kalama-sensors",
+              "thermal/qcom/Makefile rename",
+          )
+          resolved_ok &= replace_exact(
+              "drivers/soc/qcom/pmic_glink.c",
+              '\t\tstruct device_node *charger = of_get_compatible_child(pdev->dev.of_node,\n\t\t\t\t\t\t\t\t     "meizu,m2391-battery-charger");\n\t\tconst char *name = of_device_is_available(charger) ? "m2391-charger" : "power-supply";\n\n\t\tof_node_put(charger);\n\t\tret = pmic_glink_add_aux_device(pg, &pg->ps_aux, name,\n\t\t\t\t\t\t"qcom,battery-charger");',
+              '\t\tret = pmic_glink_add_aux_device(pg, &pg->ps_aux, "power-supply",\n\t\t\t\t\t\t"qcom,battery-charger");',
+              "pmic_glink.c clean",
+          )
+          resolved_ok &= replace_exact(
+              "drivers/usb/dwc3/core.c",
+              'if (of_device_is_compatible(dev->of_node, "meizu,m2391-dwc3") &&',
+              'if ((of_device_is_compatible(dev->of_node, "snps,dwc3") || of_device_is_compatible(dev->of_node, "qcom,dwc3")) &&',
+              "dwc3/core.c socrates compatible",
+          )
+
+          # Re-verify ZERO remaining conflict markers across all modified files
+          unresolved = []
+          for p_str, reason in conflicts:
+              p = pathlib.Path(p_str)
+              if not p.exists():
+                  unresolved.append((p_str, reason))
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              if any(m in txt for m in ("<<<<<<<", "=======", ">>>>>>>")):
+                  unresolved.append((p_str, f"unresolved markers ({reason})"))
+          if not resolved_ok:
+              unresolved.append(("<resolver>", "one or more targeted replacements failed"))
+          conflicts = unresolved
 
           # Remove MEIZU_DEVICE_INFO Kconfig & Makefile entries from drivers/soc/qcom/
           qcom_kconfig = pathlib.Path("drivers/soc/qcom/Kconfig")
