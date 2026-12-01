@@ -66,3 +66,28 @@ config GUNYAH_QCOM_TRUSTED_VM
 	  firmware.
 
 	  Say Y/M here if unsure and you want to support QTVMs.
+
+config GUNYAH_KALAMA_RM
+	tristate "Kalama firmware resource manager and trusted peripheral lending"
+	depends on ARM64 && OF && ARCH_QCOM
+	help
+	  Handle the original RM 1.0 message queues, doorbells, virtual IRQs
+	  and memory parcels exposed by the Kalama boot firmware. The trusted
+	  touch client uses these services to transfer its controller and IRQ
+	  between the phone OS and the trusted VM.
+
+config GUNYAH_KALAMA_VM
+	tristate "Kalama secure VM userspace interface"
+	depends on GUNYAH_KALAMA_RM && QCOM_MDT_LOADER && QCOM_SECURE_BUFFER
+	depends on EVENTFD && SYSFS
+	select SYS_HYPERVISOR
+	help
+	  Load the firmware specified by Kalama's secure VM device tree and
+	  expose its virtio backend and vCPU scheduling ABI to the vendor VMM.
+
+config GUNYAH_KALAMA_WATCHDOG
+	tristate "Kalama Gunyah apps watchdog"
+	depends on GUNYAH_KALAMA_RM && SMP && QCOM_SCM
+	help
+	  Service the virtual applications watchdog supplied by the Kalama
+	  hypervisor, verify CPU responsiveness, and report bark interrupts.

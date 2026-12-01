@@ -182,11 +182,13 @@ enum mhi_ch_ee_mask {
 /**
  * enum mhi_er_data_type - Event ring data types
  * @MHI_ER_DATA: Only client data over this ring
+ * @MHI_ER_BW_SCALE: Firmware PCIe bandwidth requests
  * @MHI_ER_CTRL: MHI control data and client data
  */
 enum mhi_er_data_type {
 	MHI_ER_DATA,
 	MHI_ER_CTRL,
+	MHI_ER_BW_SCALE,
 };
 
 /**
@@ -358,6 +360,8 @@ struct mhi_controller_config {
  * @buffer_len: Bounce buffer length
  * @index: Index of the MHI controller instance
  * @bounce_buf: Use of bounce buffer
+ * @tme_supported_image: BHIe payload starts after the fixed-size signed SBL
+ * @fallback_fw_image: alternate firmware path if the primary file is absent
  * @fbc_download: MHI host needs to do complete image transfer (optional)
  * @wake_set: Device wakeup set flag
  * @irq_flags: irq flags passed to request_irq (optional)
@@ -387,6 +391,7 @@ struct mhi_controller {
 	size_t sbl_size;
 	size_t seg_len;
 	size_t reg_len;
+	phys_addr_t phys_base;
 	struct image_info *fbc_image;
 	struct image_info *rddm_image;
 	struct mhi_chan *mhi_chan;
@@ -407,6 +412,9 @@ struct mhi_controller {
 	rwlock_t pm_lock;
 	u32 timeout_ms;
 	u32 ready_timeout_ms;
+	u32 m2_timeout_ms;
+	u32 saved_pm_state;
+	enum mhi_state saved_dev_state;
 	u32 pm_state;
 	u32 db_access;
 	enum mhi_ee_type ee;
@@ -418,6 +426,10 @@ struct mhi_controller {
 	spinlock_t transition_lock;
 	spinlock_t wlock;
 	struct mhi_link_info mhi_link_info;
+	void __iomem *bw_db;
+	int (*bw_scale)(struct mhi_controller *ctrl, struct mhi_link_info *request);
+	u32 bw_response;
+	bool bw_response_pending;
 	struct work_struct st_worker;
 	struct workqueue_struct *hiprio_wq;
 	wait_queue_head_t state_event;
@@ -443,6 +455,8 @@ struct mhi_controller {
 	size_t buffer_len;
 	int index;
 	bool bounce_buf;
+	const char *fallback_fw_image;
+	bool tme_supported_image;
 	bool fbc_download;
 	bool wake_set;
 	unsigned long irq_flags;
@@ -473,7 +487,8 @@ struct mhi_device {
 	enum mhi_device_type dev_type;
 	int ul_chan_id;
 	int dl_chan_id;
-	u32 dev_wake;
+	int dl_event_id;
+	atomic_t dev_wake;
 };
 
 /**
@@ -719,6 +734,14 @@ enum mhi_state mhi_get_mhi_state(struct mhi_controller *mhi_cntrl);
  * @mhi_cntrl: MHI controller
  */
 void mhi_soc_reset(struct mhi_controller *mhi_cntrl);
+
+/**
+ * mhi_device_get - request a device wake vote without waiting for M0
+ * @mhi_dev: device requesting wake
+ *
+ * The caller balances the vote with mhi_device_put().
+ */
+void mhi_device_get(struct mhi_device *mhi_dev);
 
 /**
  * mhi_device_get_sync - Disable device low power mode. Synchronously

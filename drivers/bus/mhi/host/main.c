@@ -388,10 +388,13 @@ void mhi_create_devices(struct mhi_controller *mhi_cntrl)
 			mhi_dev->ul_chan = mhi_chan;
 			mhi_dev->ul_chan_id = mhi_chan->chan;
 			break;
+		case DMA_BIDIRECTIONAL:
+		case DMA_NONE:
 		case DMA_FROM_DEVICE:
-			/* We use dl_chan as offload channels */
+			/* Offloaded channels use the downlink slot. */
 			mhi_dev->dl_chan = mhi_chan;
 			mhi_dev->dl_chan_id = mhi_chan->chan;
+			mhi_dev->dl_event_id = mhi_chan->er_index;
 			break;
 		default:
 			dev_err(dev, "Direction not supported\n");
@@ -413,6 +416,7 @@ void mhi_create_devices(struct mhi_controller *mhi_cntrl)
 				} else {
 					mhi_dev->dl_chan = mhi_chan;
 					mhi_dev->dl_chan_id = mhi_chan->chan;
+					mhi_dev->dl_event_id = mhi_chan->er_index;
 				}
 				get_device(&mhi_dev->dev);
 				mhi_chan->mhi_dev = mhi_dev;
@@ -855,6 +859,17 @@ int mhi_process_ctrl_ev_ring(struct mhi_controller *mhi_cntrl,
 
 		trace_mhi_ctrl_event(mhi_cntrl, local_rp);
 
+		if (mhi_event->data_type == MHI_ER_BW_SCALE) {
+			/* Multiple outstanding requests supersede each other. */
+			if (type == MHI_PKT_TYPE_BW_REQ_EVENT && mhi_cntrl->bw_db) {
+				mhi_event->bw_request.target_link_speed = MHI_TRE_GET_EV_LINKSPEED(local_rp);
+				mhi_event->bw_request.target_link_width = MHI_TRE_GET_EV_LINKWIDTH(local_rp);
+				mhi_event->bw_seq = FIELD_GET(GENMASK(15, 8), MHI_TRE_GET_DWORD(local_rp, 0));
+				schedule_work(&mhi_event->bw_work);
+			}
+			goto recycle;
+		}
+
 		switch (type) {
 		case MHI_PKT_TYPE_BW_REQ_EVENT:
 		{
@@ -968,6 +983,7 @@ int mhi_process_ctrl_ev_ring(struct mhi_controller *mhi_cntrl,
 			break;
 		}
 
+recycle:
 		mhi_recycle_ev_ring_element(mhi_cntrl, ev_ring);
 		local_rp = ev_ring->rp;
 

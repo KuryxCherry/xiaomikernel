@@ -784,6 +784,195 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 static void socinfo_debugfs_exit(struct qcom_socinfo *qcom_socinfo) {  }
 #endif /* CONFIG_DEBUG_FS */
 
+/* The version 14 subset table uses one little-endian word per part. */
+static const u8 *socinfo_subset_table(const struct socinfo *info, size_t size,
+				      u32 *count)
+{
+	u32 offset;
+
+	if (size < offsetofend(struct socinfo, nsubset_parts_array_offset) ||
+	    le32_to_cpu(info->fmt) < SOCINFO_VERSION(0, 14))
+		return NULL;
+	offset = le32_to_cpu(info->nsubset_parts_array_offset);
+	*count = le32_to_cpu(info->num_subset_parts);
+	if (!offset || !*count || offset > size || *count > (size - offset) / sizeof(__le32))
+		return NULL;
+	return (const u8 *)info + offset;
+}
+
+int qcom_socinfo_get_subpart(unsigned int part, u32 *value)
+{
+	const struct socinfo *info;
+	const u8 *table;
+	u32 count;
+	size_t size;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+	table = socinfo_subset_table(info, size, &count);
+	if (!table || part >= count)
+		return -ENODATA;
+	*value = get_unaligned_le32(table + part * sizeof(__le32));
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_socinfo_get_subpart);
+
+bool qcom_socinfo_part_disabled(unsigned int part)
+{
+	u32 value;
+
+	return !qcom_socinfo_get_subpart(part, &value) && (value & BIT(0));
+}
+EXPORT_SYMBOL_GPL(qcom_socinfo_part_disabled);
+
+int qcom_socinfo_get_adreno(struct qcom_socinfo_adreno *gpu)
+{
+	struct socinfo *info;
+	const u8 *entry;
+	size_t size;
+	u32 count, offset;
+	const size_t stride = 3 * sizeof(__le32) + SMEM_SOCINFO_CHIP_ID_LENGTH;
+
+	memset(gpu, 0, sizeof(*gpu));
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+	if (size < offsetofend(struct socinfo, nnum_partname_mapping) ||
+	    le32_to_cpu(info->fmt) < SOCINFO_VERSION(0, 16))
+		return -ENODATA;
+
+	offset = le32_to_cpu(info->npartnamemap_offset);
+	count = le32_to_cpu(info->nnum_partname_mapping);
+	if (offset > size || count > (size - offset) / stride)
+		return -EINVAL;
+	gpu->feature_code = le32_to_cpu(info->feature_code);
+	gpu->pcode = le32_to_cpu(info->pcode);
+	entry = (const u8 *)info + offset;
+	while (count--) {
+		if (get_unaligned_le32(entry) == 1) {
+			gpu->chip_id = get_unaligned_le32(entry + 4);
+			gpu->vulkan_id = get_unaligned_le32(entry + 8);
+			strscpy(gpu->part_name, entry + 12, sizeof(gpu->part_name));
+			break;
+		}
+		entry += stride;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_socinfo_get_adreno);
+
+/* Qualcomm NFC and board userspace read the hardware platform name from soc0. */
+static const char *const socinfo_hw_platform[] = {
+	[0]  = "Unknown",
+	[1]  = "Surf",
+	[2]  = "FFA",
+	[3]  = "Fluid",
+	[4]  = "SVLTE_FFA",
+	[5]  = "SLVTE_SURF",
+	[7]  = "MDM_MTP_NO_DISPLAY",
+	[8]  = "MTP",
+	[9]  = "Liquid",
+	[10] = "Dragon",
+	[11] = "QRD",
+	[13] = "HRD",
+	[14] = "DTV",
+	[21] = "RCM",
+	[23] = "STP",
+	[24] = "SBC",
+	[25] = "ADP",
+	[31] = "HDK",
+	[32] = "IOT",
+	[33] = "ATP",
+	[34] = "IDP",
+	[36] = "WDP",
+	[39] = "X100",
+};
+
+static ssize_t hw_platform_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	const struct socinfo *info;
+	size_t size;
+	u32 hw_plat;
+	const char *name;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+	if (size < offsetofend(struct socinfo, hw_plat) ||
+	    le32_to_cpu(info->fmt) < SOCINFO_VERSION(0, 3))
+		return -ENODATA;
+
+	hw_plat = le32_to_cpu(info->hw_plat);
+	name = hw_plat < ARRAY_SIZE(socinfo_hw_platform) ?
+	       socinfo_hw_platform[hw_plat] : NULL;
+	if (!name)
+		name = "Unknown";
+
+	return sysfs_emit(buf, "%s\n", name);
+}
+static DEVICE_ATTR_RO(hw_platform);
+
+/* Qualcomm display userspace reads a hexadecimal mask of disabled parts. */
+static ssize_t subset_parts_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	const struct socinfo *info;
+	const u8 *table;
+	u32 count, i, mask = 0;
+	size_t size;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+	table = socinfo_subset_table(info, size, &count);
+	if (!table)
+		return -ENODATA;
+	for (i = 0; i < min(count, 32U); i++) {
+		if (get_unaligned_le32(table + i * sizeof(__le32)) & BIT(0))
+			mask |= BIT(i);
+	}
+	return sysfs_emit(buf, "%x\n", mask);
+}
+static DEVICE_ATTR_RO(subset_parts);
+
+static umode_t socinfo_attr_is_visible(struct kobject *kobj,
+				       struct attribute *attr, int n)
+{
+	const struct socinfo *info;
+	size_t size;
+	u32 num_parts;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info))
+		return 0;
+
+	if (attr == &dev_attr_hw_platform.attr) {
+		if (size >= offsetofend(struct socinfo, hw_plat) &&
+		    le32_to_cpu(info->fmt) >= SOCINFO_VERSION(0, 3))
+			return attr->mode;
+		return 0;
+	}
+
+	if (attr == &dev_attr_subset_parts.attr)
+		return socinfo_subset_table(info, size, &num_parts) ?
+		       attr->mode : 0;
+
+	return attr->mode;
+}
+
+static struct attribute *socinfo_custom_attrs[] = {
+	&dev_attr_hw_platform.attr,
+	&dev_attr_subset_parts.attr,
+	NULL,
+};
+
+static const struct attribute_group socinfo_custom_group = {
+	.attrs = socinfo_custom_attrs,
+	.is_visible = socinfo_attr_is_visible,
+};
+
 static int qcom_socinfo_probe(struct platform_device *pdev)
 {
 	struct qcom_socinfo *qs;
@@ -819,6 +1008,8 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 		if (!qs->attr.serial_number)
 			return -ENOMEM;
 	}
+
+	qs->attr.custom_attr_group = &socinfo_custom_group;
 
 	qs->soc_dev = soc_device_register(&qs->attr);
 	if (IS_ERR(qs->soc_dev))

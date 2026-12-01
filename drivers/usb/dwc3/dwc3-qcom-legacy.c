@@ -18,11 +18,16 @@
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
 #include <linux/usb/of.h>
+#include <linux/regulator/consumer.h>
+#include <linux/usb/role.h>
+#include <linux/usb/dwc3-qcom.h>
+#include <linux/usb/typec_dp.h>
+#include <linux/usb/typec_mux.h>
 #include <linux/reset.h>
 #include <linux/iopoll.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb.h>
-#include "core.h"
+#include "glue.h"
 
 /* USB QSCRATCH Hardware registers */
 #define QSCRATCH_HS_PHY_CTRL			0x10
@@ -71,8 +76,9 @@ struct dwc3_qcom_port {
 };
 
 struct dwc3_qcom {
+	/* The child reads this prefix while it probes, including after probe defer. */
+	struct dwc3_kalama_glue glue;
 	struct device		*dev;
-	void __iomem		*qscratch_base;
 	struct platform_device	*dwc3;
 	struct clk		**clks;
 	int			num_clocks;
@@ -82,6 +88,8 @@ struct dwc3_qcom {
 
 	struct extcon_dev	*edev;
 	struct extcon_dev	*host_edev;
+	struct work_struct	eud_work;
+	struct notifier_block	eud_nb;
 	struct notifier_block	vbus_nb;
 	struct notifier_block	host_nb;
 
@@ -90,6 +98,22 @@ struct dwc3_qcom {
 	bool			pm_suspended;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
+
+	/* The Kalama connector remains registered when data is disabled. */
+	bool			kalama;
+	struct mutex		role_lock;
+	struct typec_switch	*lane_switch;
+	struct typec_mux	*lane_mux;
+	enum typec_orientation	lane_orientation;
+	unsigned int		dp_lanes;
+	void __iomem		*usb_access;
+	struct usb_role_switch	*role_sw;
+	enum usb_role		requested_role;
+	bool			role_pending;
+	bool			data_enabled;
+	struct clk		*core_clk;
+	struct regulator	*gdsc;
+	u32			rate_active, rate_hs, rate_idle;
 };
 
 static inline void dwc3_qcom_setbits(void __iomem *base, u32 offset, u32 val)
@@ -119,14 +143,14 @@ static inline void dwc3_qcom_clrbits(void __iomem *base, u32 offset, u32 val)
 static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
 {
 	if (enable) {
-		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_SS_PHY_CTRL,
+		dwc3_qcom_setbits(qcom->glue.qscratch_base, QSCRATCH_SS_PHY_CTRL,
 				  LANE0_PWR_PRESENT);
-		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_HS_PHY_CTRL,
+		dwc3_qcom_setbits(qcom->glue.qscratch_base, QSCRATCH_HS_PHY_CTRL,
 				  UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
 	} else {
-		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_SS_PHY_CTRL,
+		dwc3_qcom_clrbits(qcom->glue.qscratch_base, QSCRATCH_SS_PHY_CTRL,
 				  LANE0_PWR_PRESENT);
-		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_HS_PHY_CTRL,
+		dwc3_qcom_clrbits(qcom->glue.qscratch_base, QSCRATCH_HS_PHY_CTRL,
 				  UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
 	}
 }
@@ -253,14 +277,30 @@ static int dwc3_qcom_interconnect_init(struct dwc3_qcom *qcom)
 				     "failed to get usb-ddr path\n");
 	}
 
-	qcom->icc_path_apps = of_icc_get(dev, "apps-usb");
+	qcom->icc_path_apps = of_icc_get(dev, qcom->kalama ? "ddr-usb" : "apps-usb");
 	if (IS_ERR(qcom->icc_path_apps)) {
 		ret = dev_err_probe(dev, PTR_ERR(qcom->icc_path_apps),
 				    "failed to get apps-usb path\n");
 		goto put_path_ddr;
 	}
 
-	max_speed = usb_get_maximum_speed(&qcom->dwc3->dev);
+	if (qcom->kalama) {
+		struct device_node *np __free(device_node) =
+			of_get_compatible_child(dev->of_node, "snps,dwc3");
+		const char *speed;
+
+		if (!np) {
+			ret = -ENODEV;
+			goto put_path_apps;
+		}
+		if (!of_property_read_string(np, "maximum-speed", &speed) &&
+		    !strcmp(speed, "high-speed"))
+			max_speed = USB_SPEED_HIGH;
+		else
+			max_speed = USB_SPEED_SUPER;
+	} else {
+		max_speed = usb_get_maximum_speed(&qcom->dwc3->dev);
+	}
 	if (max_speed >= USB_SPEED_SUPER || max_speed == USB_SPEED_UNKNOWN) {
 		ret = icc_set_bw(qcom->icc_path_ddr,
 				USB_MEMORY_AVG_SS_BW, USB_MEMORY_PEAK_SS_BW);
@@ -308,6 +348,8 @@ static bool dwc3_qcom_is_host(struct dwc3_qcom *qcom)
 	/*
 	 * FIXME: Fix this layering violation.
 	 */
+	if (!qcom->dwc3)
+		return false;
 	dwc = platform_get_drvdata(qcom->dwc3);
 
 	/* Core driver may not have probed yet. */
@@ -431,10 +473,12 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	if (qcom->is_suspended)
 		return 0;
 
-	for (i = 0; i < qcom->num_ports; i++) {
-		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
-		if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
-			dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
+	if (dwc3_qcom_is_host(qcom)) {
+		for (i = 0; i < qcom->num_ports; i++) {
+			val = readl(qcom->glue.qscratch_base + pwr_evnt_irq_stat_reg[i]);
+			if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
+				dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
+		}
 	}
 
 	for (i = qcom->num_clocks - 1; i >= 0; i--)
@@ -443,6 +487,12 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	ret = dwc3_qcom_interconnect_disable(qcom);
 	if (ret)
 		dev_warn(qcom->dev, "failed to disable interconnect: %d\n", ret);
+
+	if (qcom->gdsc) {
+		ret = regulator_disable(qcom->gdsc);
+		if (ret)
+			dev_warn(qcom->dev, "failed to disable USB3 GDSC: %d\n", ret);
+	}
 
 	/*
 	 * The role is stable during suspend as role switching is done from a
@@ -470,11 +520,21 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (dwc3_qcom_is_host(qcom) && wakeup)
 		dwc3_qcom_disable_interrupts(qcom);
 
+	if (qcom->gdsc) {
+		ret = regulator_enable(qcom->gdsc);
+		if (ret) {
+			dev_err(qcom->dev, "failed to enable USB3 GDSC: %d\n", ret);
+			return ret;
+		}
+	}
+
 	for (i = 0; i < qcom->num_clocks; i++) {
 		ret = clk_prepare_enable(qcom->clks[i]);
 		if (ret < 0) {
 			while (--i >= 0)
 				clk_disable_unprepare(qcom->clks[i]);
+			if (qcom->gdsc)
+				regulator_disable(qcom->gdsc);
 			return ret;
 		}
 	}
@@ -485,7 +545,7 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 
 	/* Clear existing events from PHY related to L2 in/out */
 	for (i = 0; i < qcom->num_ports; i++) {
-		dwc3_qcom_setbits(qcom->qscratch_base,
+		dwc3_qcom_setbits(qcom->glue.qscratch_base,
 				  pwr_evnt_irq_stat_reg[i],
 				  PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK);
 	}
@@ -498,7 +558,7 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
 {
 	struct dwc3_qcom *qcom = data;
-	struct dwc3	*dwc = platform_get_drvdata(qcom->dwc3);
+	struct dwc3 *dwc;
 
 	/* If pm_suspended then let pm_resume take care of resuming h/w */
 	if (qcom->pm_suspended)
@@ -508,26 +568,32 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
 	 * This is safe as role switching is done from a freezable workqueue
 	 * and the wakeup interrupts are disabled as part of resume.
 	 */
-	if (dwc3_qcom_is_host(qcom))
+	if (dwc3_qcom_is_host(qcom)) {
+		dwc = platform_get_drvdata(qcom->dwc3);
 		pm_runtime_resume(&dwc->xhci->dev);
+	}
 
 	return IRQ_HANDLED;
 }
 
-static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+static void dwc3_qcom_select_pipe_clk(struct dwc3_qcom *qcom, bool use_utmi)
 {
 	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
-	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+	dwc3_qcom_setbits(qcom->glue.qscratch_base, QSCRATCH_GENERAL_CFG,
 			  PIPE_UTMI_CLK_DIS);
 
 	usleep_range(100, 1000);
 
-	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
-			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+	if (use_utmi)
+		dwc3_qcom_setbits(qcom->glue.qscratch_base, QSCRATCH_GENERAL_CFG,
+				   PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+	else
+		dwc3_qcom_clrbits(qcom->glue.qscratch_base, QSCRATCH_GENERAL_CFG,
+				   PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
 
 	usleep_range(100, 1000);
 
-	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+	dwc3_qcom_clrbits(qcom->glue.qscratch_base, QSCRATCH_GENERAL_CFG,
 			  PIPE_UTMI_CLK_DIS);
 }
 
@@ -657,6 +723,10 @@ static int dwc3_qcom_clk_init(struct dwc3_qcom *qcom, int count)
 {
 	struct device		*dev = qcom->dev;
 	struct device_node	*np = dev->of_node;
+	/* The Kalama bus FSM needs its interface and NoC clocks before the core. */
+	static const char * const ordered[] = {
+		"sleep_clk", "iface_clk", "bus_aggr_clk", "core_clk", "utmi_clk",
+	};
 	int			i;
 
 	if (!np || !count)
@@ -664,6 +734,9 @@ static int dwc3_qcom_clk_init(struct dwc3_qcom *qcom, int count)
 
 	if (count < 0)
 		return count;
+
+	if (qcom->kalama && count != ARRAY_SIZE(ordered))
+		return -EINVAL;
 
 	qcom->num_clocks = count;
 
@@ -676,10 +749,12 @@ static int dwc3_qcom_clk_init(struct dwc3_qcom *qcom, int count)
 		struct clk	*clk;
 		int		ret;
 
-		clk = of_clk_get(np, i);
+		clk = qcom->kalama ? of_clk_get_by_name(np, ordered[i]) : of_clk_get(np, i);
 		if (IS_ERR(clk)) {
-			while (--i >= 0)
+			while (--i >= 0) {
+				clk_disable_unprepare(qcom->clks[i]);
 				clk_put(qcom->clks[i]);
+			}
 			return PTR_ERR(clk);
 		}
 
@@ -695,6 +770,8 @@ static int dwc3_qcom_clk_init(struct dwc3_qcom *qcom, int count)
 		}
 
 		qcom->clks[i] = clk;
+		if (qcom->kalama && !strcmp(ordered[i], "core_clk"))
+			qcom->core_clk = clk;
 	}
 
 	return 0;
@@ -730,6 +807,325 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 	return ret;
 }
 
+/* Quiesce the UDC or xHCI before changing the electrical role or cutting data. */
+static void kalama_remove_core(struct dwc3_qcom *qcom)
+{
+	if (!qcom->dwc3)
+		return;
+
+	of_platform_depopulate(qcom->dev);
+	platform_device_put(qcom->dwc3);
+	qcom->dwc3 = NULL;
+}
+
+static bool kalama_has_usb_access(struct dwc3_qcom *qcom)
+{
+	return readl(qcom->usb_access) == 0xf;
+}
+
+static int kalama_update_core(struct dwc3_qcom *qcom)
+{
+	enum usb_role role = qcom->requested_role;
+	enum usb_dr_mode mode;
+	u32 rate = qcom->rate_active;
+	int ret;
+
+	if (qcom->edev && extcon_get_state(qcom->edev, EXTCON_JIG) > 0)
+		role = extcon_get_state(qcom->edev, EXTCON_USB) > 0 ?
+			USB_ROLE_DEVICE : USB_ROLE_NONE;
+	mode = role == USB_ROLE_HOST ?
+				USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
+
+	if (!kalama_has_usb_access(qcom)) {
+		kalama_remove_core(qcom);
+		return qcom->data_enabled ? -EACCES : 0;
+	}
+	if (!qcom->data_enabled) {
+		kalama_remove_core(qcom);
+		dwc3_qcom_vbus_override_enable(qcom, false);
+		return 0;
+	}
+	if (qcom->dwc3 && qcom->glue.child_mode != mode)
+		kalama_remove_core(qcom);
+
+	if (role == USB_ROLE_NONE)
+		rate = qcom->rate_idle;
+	else if (mode == USB_DR_MODE_HOST &&
+		 (qcom->glue.usb2_only || device_property_read_bool(qcom->dev, "qcom,select-utmi-as-pipe-clk")))
+		rate = qcom->rate_hs;
+	ret = clk_set_rate(qcom->core_clk, rate);
+	if (ret)
+		return ret;
+
+	if (!qcom->dwc3 && device_property_read_bool(qcom->dev, "qcom,select-utmi-as-pipe-clk"))
+		dwc3_qcom_select_pipe_clk(qcom, true);
+	dwc3_qcom_vbus_override_enable(qcom, role == USB_ROLE_DEVICE);
+	if (qcom->dwc3)
+		return 0;
+
+	qcom->glue.child_mode = mode;
+	return dwc3_qcom_of_register_core(to_platform_device(qcom->dev));
+}
+
+static void kalama_update_eud(struct work_struct *work)
+{
+	struct dwc3_qcom *qcom = container_of(work, struct dwc3_qcom, eud_work);
+	int ret;
+
+	ret = pm_runtime_resume_and_get(qcom->dev);
+	if (ret < 0)
+		return;
+	mutex_lock(&qcom->role_lock);
+	if (qcom->pm_suspended || qcom->is_suspended) {
+		qcom->role_pending = true;
+		ret = 0;
+	} else {
+		ret = kalama_update_core(qcom);
+	}
+	mutex_unlock(&qcom->role_lock);
+	pm_runtime_put(qcom->dev);
+	if (ret && ret != -EACCES)
+		dev_warn_ratelimited(qcom->dev, "EUD cable update failed: %d\n", ret);
+}
+
+static int kalama_eud_event(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, eud_nb);
+
+	queue_work(system_freezable_wq, &qcom->eud_work);
+	return NOTIFY_OK;
+}
+
+static void kalama_mux_put(void *data)
+{
+	typec_mux_put(data);
+}
+
+static void kalama_switch_put(void *data)
+{
+	typec_switch_put(data);
+}
+
+static int kalama_get_lane_controls(struct dwc3_qcom *qcom)
+{
+	struct device *dev = qcom->dev;
+	int ret;
+
+	/* Shipping HS-only boards have no USB SuperSpeed lanes to release. */
+	if (!device_property_present(dev, "mode-switch"))
+		return 0;
+	qcom->lane_mux = typec_mux_get(dev);
+	if (IS_ERR_OR_NULL(qcom->lane_mux))
+		return qcom->lane_mux ? PTR_ERR(qcom->lane_mux) : -ENODEV;
+	ret = devm_add_action_or_reset(dev, kalama_mux_put, qcom->lane_mux);
+	if (ret)
+		return ret;
+	qcom->lane_switch = typec_switch_get(dev);
+	if (IS_ERR_OR_NULL(qcom->lane_switch))
+		return qcom->lane_switch ? PTR_ERR(qcom->lane_switch) : -ENODEV;
+	return devm_add_action_or_reset(dev, kalama_switch_put, qcom->lane_switch);
+}
+
+static int kalama_set_lane_route(struct dwc3_qcom *qcom, unsigned int lanes,
+				 enum typec_orientation orientation)
+{
+	struct typec_altmode dp = { .svid = USB_TYPEC_DP_SID, .mode = USB_TYPEC_DP_MODE };
+	struct typec_mux_state mux = { .mode = TYPEC_STATE_USB };
+	int ret;
+
+	if (lanes) {
+		mux.alt = &dp;
+		mux.mode = lanes == 4 ? TYPEC_DP_STATE_C : TYPEC_DP_STATE_D;
+		ret = typec_switch_set(qcom->lane_switch, orientation);
+		if (ret)
+			return ret;
+	}
+	return typec_mux_set(qcom->lane_mux, &mux);
+}
+
+static struct platform_driver kalama_driver;
+
+int dwc3_qcom_set_dp_lanes(struct device *dev, unsigned int lanes,
+			   enum typec_orientation orientation)
+{
+	struct dwc3_qcom *qcom;
+	bool old_usb2;
+	int ret;
+
+	if (lanes && ((lanes != 2 && lanes != 4) || orientation == TYPEC_ORIENTATION_NONE))
+		return -EINVAL;
+	device_lock(dev);
+	if (dev->driver != &kalama_driver.driver || !device_is_bound(dev)) {
+		ret = -EAGAIN;
+		goto out_unlock;
+	}
+	qcom = dev_get_drvdata(dev);
+	if (!qcom->kalama) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (!qcom->lane_mux) {
+		ret = device_property_read_bool(dev, "qcom,select-utmi-as-pipe-clk") ? 0 : -ENODEV;
+		goto out_unlock;
+	}
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		goto out_unlock;
+	mutex_lock(&qcom->role_lock);
+	if (!kalama_has_usb_access(qcom)) {
+		ret = -EACCES;
+		goto out_pm;
+	}
+	if (qcom->dp_lanes == lanes && (!lanes || qcom->lane_orientation == orientation))
+		goto out_pm;
+
+	/* The combo PHY can reset its PLL when orientation or allocation changes.
+	 * Quiesce xHCI or the gadget before the reset, preserving the UCSI role.
+	 */
+	old_usb2 = qcom->glue.usb2_only;
+	kalama_remove_core(qcom);
+	ret = kalama_set_lane_route(qcom, lanes, orientation);
+	if (!ret) {
+		qcom->glue.usb2_only = lanes == 4;
+		dwc3_qcom_select_pipe_clk(qcom, qcom->glue.usb2_only);
+		ret = kalama_update_core(qcom);
+	}
+	if (ret) {
+		int restore;
+
+		restore = kalama_set_lane_route(qcom, qcom->dp_lanes, qcom->lane_orientation);
+		qcom->glue.usb2_only = old_usb2;
+		dwc3_qcom_select_pipe_clk(qcom, old_usb2);
+		if (!restore)
+			restore = kalama_update_core(qcom);
+		if (restore)
+			dev_err(dev, "could not restore USB lane allocation: %d\n", restore);
+	} else {
+		qcom->dp_lanes = lanes;
+		qcom->lane_orientation = orientation;
+	}
+out_pm:
+	mutex_unlock(&qcom->role_lock);
+	pm_runtime_put(dev);
+out_unlock:
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dwc3_qcom_set_dp_lanes);
+
+static int kalama_set_role(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct dwc3_qcom *qcom = usb_role_switch_get_drvdata(sw);
+	int ret;
+
+	ret = pm_runtime_resume_and_get(qcom->dev);
+	if (ret < 0)
+		return ret;
+	mutex_lock(&qcom->role_lock);
+	qcom->requested_role = role;
+	if (qcom->pm_suspended || qcom->is_suspended) {
+		qcom->role_pending = true;
+		ret = 0;
+	} else {
+		ret = kalama_update_core(qcom);
+	}
+	mutex_unlock(&qcom->role_lock);
+	pm_runtime_put(qcom->dev);
+
+	return ret;
+}
+
+static ssize_t mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
+	enum usb_role role;
+
+	guard(mutex)(&qcom->role_lock);
+	role = qcom->data_enabled && kalama_has_usb_access(qcom) ?
+		qcom->requested_role : USB_ROLE_NONE;
+	return sysfs_emit(buf, "%s\n", role == USB_ROLE_DEVICE ? "peripheral" :
+				       role == USB_ROLE_HOST ? "host" : "none");
+}
+
+static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
+	enum usb_role role;
+	int ret;
+
+	if (sysfs_streq(buf, "host"))
+		role = USB_ROLE_HOST;
+	else if (sysfs_streq(buf, "peripheral"))
+		role = USB_ROLE_DEVICE;
+	else if (sysfs_streq(buf, "none"))
+		role = USB_ROLE_NONE;
+	else
+		return -EINVAL;
+
+	ret = usb_role_switch_set_role(qcom->role_sw, role);
+	return ret ? ret : (ssize_t)count;
+}
+static DEVICE_ATTR_RW(mode);
+
+static int kalama_enable_data(struct dwc3_qcom *qcom, bool enable)
+{
+	bool previous;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(qcom->dev);
+	if (ret < 0)
+		return ret;
+	mutex_lock(&qcom->role_lock);
+	previous = qcom->data_enabled;
+	qcom->data_enabled = enable;
+	ret = kalama_update_core(qcom);
+	if (ret)
+		qcom->data_enabled = previous;
+	mutex_unlock(&qcom->role_lock);
+	pm_runtime_put(qcom->dev);
+	return ret;
+}
+
+static ssize_t dynamic_disable_store(struct device *dev, struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	bool disabled;
+	int ret = kstrtobool(buf, &disabled);
+
+	if (!ret)
+		ret = kalama_enable_data(dev_get_drvdata(dev), !disabled);
+	return ret ? ret : (ssize_t)count;
+}
+static DEVICE_ATTR_WO(dynamic_disable);
+
+static ssize_t usb_data_enabled_show(struct device *dev, struct device_attribute *attr,
+				     char *buf)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
+
+	guard(mutex)(&qcom->role_lock);
+	return sysfs_emit(buf, "%u\n", qcom->data_enabled && kalama_has_usb_access(qcom));
+}
+
+static ssize_t usb_data_enabled_store(struct device *dev, struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	bool enabled;
+	int ret = kstrtobool(buf, &enabled);
+
+	if (!ret)
+		ret = kalama_enable_data(dev_get_drvdata(dev), enabled);
+	return ret ? ret : (ssize_t)count;
+}
+static DEVICE_ATTR_RW(usb_data_enabled);
+
+static struct attribute *kalama_attrs[] = {
+	&dev_attr_mode.attr, &dev_attr_usb_data_enabled.attr,
+	&dev_attr_dynamic_disable.attr, NULL,
+};
+ATTRIBUTE_GROUPS(kalama);
+
 static int dwc3_qcom_probe(struct platform_device *pdev)
 {
 	struct device_node	*np = pdev->dev.of_node;
@@ -745,17 +1141,40 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, qcom);
 	qcom->dev = &pdev->dev;
+	qcom->kalama = of_device_is_compatible(np, "qcom,dwc-usb3-msm");
+	if (qcom->kalama) {
+		if (of_property_read_u32(np, "qcom,core-clk-rate", &qcom->rate_active) ||
+		    of_property_read_u32(np, "qcom,core-clk-rate-hs", &qcom->rate_hs) ||
+		    of_property_read_u32(np, "qcom,core-clk-rate-disconnected", &qcom->rate_idle))
+			return dev_err_probe(dev, -EINVAL, "missing controller clock rates\n");
+
+		ret = kalama_get_lane_controls(qcom);
+		if (ret)
+			return dev_err_probe(dev, ret, "USB/DP combo lane controls unavailable\n");
+		qcom->gdsc = devm_regulator_get(dev, "USB3_GDSC");
+		if (IS_ERR(qcom->gdsc))
+			return dev_err_probe(dev, PTR_ERR(qcom->gdsc), "USB domain unavailable\n");
+		ret = regulator_enable(qcom->gdsc);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to enable USB domain\n");
+		ret = dwc3_qcom_interconnect_init(qcom);
+		if (ret) {
+			regulator_disable(qcom->gdsc);
+			return ret;
+		}
+		mutex_init(&qcom->role_lock);
+	}
 
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
-		return dev_err_probe(&pdev->dev, PTR_ERR(qcom->resets),
-				     "failed to get resets\n");
+		ret = dev_err_probe(dev, PTR_ERR(qcom->resets), "failed to get resets\n");
+		goto release_icc;
 	}
 
 	ret = reset_control_assert(qcom->resets);
 	if (ret) {
 		dev_err(&pdev->dev, "failed to assert resets, err=%d\n", ret);
-		return ret;
+		goto release_icc;
 	}
 
 	usleep_range(10, 1000);
@@ -772,9 +1191,36 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		goto reset_assert;
 	}
 
-	qcom->qscratch_base = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(qcom->qscratch_base)) {
-		ret = PTR_ERR(qcom->qscratch_base);
+	if (qcom->kalama) {
+		struct resource *r = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+		struct resource scratch = {};
+		struct resource *access;
+
+		if (!r || resource_size(r) < SDM845_QSCRATCH_BASE_OFFSET + SDM845_QSCRATCH_SIZE) {
+			ret = -EINVAL;
+			goto clk_disable;
+		}
+		scratch.start = r->start + SDM845_QSCRATCH_BASE_OFFSET;
+		scratch.end = scratch.start + SDM845_QSCRATCH_SIZE - 1;
+		scratch.flags = IORESOURCE_MEM;
+		scratch.name = "qscratch";
+		qcom->glue.qscratch_base = devm_ioremap_resource(dev, &scratch);
+		/* TCSRCC owns the aperture; USB only reads its firmware access gate. */
+		access = platform_get_resource_byname(pdev, IORESOURCE_MEM, "tcsr_dyn_en_dis");
+		if (!access || resource_size(access) < sizeof(u32)) {
+			ret = -EINVAL;
+			goto clk_disable;
+		}
+		qcom->usb_access = devm_ioremap(dev, access->start, sizeof(u32));
+		if (!qcom->usb_access) {
+			ret = -ENOMEM;
+			goto clk_disable;
+		}
+	} else {
+		qcom->glue.qscratch_base = devm_platform_ioremap_resource(pdev, 0);
+	}
+	if (IS_ERR(qcom->glue.qscratch_base)) {
+		ret = PTR_ERR(qcom->glue.qscratch_base);
 		goto clk_disable;
 	}
 
@@ -790,8 +1236,56 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	 */
 	ignore_pipe_clk = device_property_read_bool(dev,
 				"qcom,select-utmi-as-pipe-clk");
-	if (ignore_pipe_clk)
-		dwc3_qcom_select_utmi_clk(qcom);
+	if (ignore_pipe_clk && !qcom->kalama)
+		dwc3_qcom_select_pipe_clk(qcom, true);
+
+	if (qcom->kalama) {
+		struct usb_role_switch_desc desc = {
+			.fwnode = dev_fwnode(dev),
+			.set = kalama_set_role,
+			.driver_data = qcom,
+		};
+
+		if (IS_ENABLED(CONFIG_USB_KALAMA_EUD) && of_property_present(np, "extcon")) {
+			qcom->edev = extcon_get_edev_by_phandle(dev, 0);
+			if (IS_ERR(qcom->edev)) {
+				ret = dev_err_probe(dev, PTR_ERR(qcom->edev), "EUD cable provider\n");
+				goto clk_disable;
+			}
+		}
+		/* A closed firmware gate at probe is independent of the user's data policy. */
+		qcom->data_enabled = true;
+		ret = kalama_update_core(qcom);
+		if (ret && (ret != -EACCES || kalama_has_usb_access(qcom)))
+			goto clk_disable;
+		/* The switch must be usable immediately when UCSI finds it. */
+		pm_runtime_set_active(dev);
+		pm_runtime_enable(dev);
+		pm_runtime_forbid(dev);
+		qcom->role_sw = usb_role_switch_register(dev, &desc);
+		if (IS_ERR(qcom->role_sw)) {
+			ret = PTR_ERR(qcom->role_sw);
+			pm_runtime_allow(dev);
+			pm_runtime_disable(dev);
+			kalama_remove_core(qcom);
+			goto clk_disable;
+		}
+		if (qcom->edev) {
+			INIT_WORK(&qcom->eud_work, kalama_update_eud);
+			qcom->eud_nb.notifier_call = kalama_eud_event;
+			ret = extcon_register_notifier(qcom->edev, EXTCON_USB, &qcom->eud_nb);
+			if (ret) {
+				usb_role_switch_unregister(qcom->role_sw);
+				pm_runtime_allow(dev);
+				pm_runtime_disable(dev);
+				kalama_remove_core(qcom);
+				goto clk_disable;
+			}
+			schedule_work(&qcom->eud_work);
+		}
+		device_init_wakeup(dev, true);
+		return 0;
+	}
 
 	ret = dwc3_qcom_of_register_core(pdev);
 	if (ret) {
@@ -837,7 +1331,11 @@ clk_disable:
 	}
 reset_assert:
 	reset_control_assert(qcom->resets);
-
+release_icc:
+	if (qcom->kalama)
+		dwc3_qcom_interconnect_exit(qcom);
+	if (qcom->gdsc)
+		regulator_disable(qcom->gdsc);
 	return ret;
 }
 
@@ -847,8 +1345,18 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int i;
 
-	of_platform_depopulate(&pdev->dev);
-	platform_device_put(qcom->dwc3);
+	if (qcom->kalama) {
+		if (qcom->edev) {
+			extcon_unregister_notifier(qcom->edev, EXTCON_USB, &qcom->eud_nb);
+			cancel_work_sync(&qcom->eud_work);
+		}
+		usb_role_switch_unregister(qcom->role_sw);
+		kalama_remove_core(qcom);
+		device_init_wakeup(dev, false);
+	} else {
+		of_platform_depopulate(&pdev->dev);
+		platform_device_put(qcom->dwc3);
+	}
 
 	for (i = qcom->num_clocks - 1; i >= 0; i--) {
 		clk_disable_unprepare(qcom->clks[i]);
@@ -857,6 +1365,8 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	qcom->num_clocks = 0;
 
 	dwc3_qcom_interconnect_exit(qcom);
+	if (qcom->gdsc && !qcom->is_suspended)
+		regulator_disable(qcom->gdsc);
 	reset_control_assert(qcom->resets);
 
 	pm_runtime_allow(dev);
@@ -869,13 +1379,15 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
+	if (qcom->kalama)
+		mutex_lock(&qcom->role_lock);
 	ret = dwc3_qcom_suspend(qcom, wakeup);
-	if (ret)
-		return ret;
+	if (!ret)
+		qcom->pm_suspended = true;
+	if (qcom->kalama)
+		mutex_unlock(&qcom->role_lock);
 
-	qcom->pm_suspended = true;
-
-	return 0;
+	return ret;
 }
 
 static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
@@ -884,13 +1396,20 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
+	if (qcom->kalama)
+		mutex_lock(&qcom->role_lock);
 	ret = dwc3_qcom_resume(qcom, wakeup);
-	if (ret)
-		return ret;
+	if (!ret) {
+		qcom->pm_suspended = false;
+		if (qcom->kalama && qcom->role_pending) {
+			qcom->role_pending = false;
+			kalama_update_core(qcom);
+		}
+	}
+	if (qcom->kalama)
+		mutex_unlock(&qcom->role_lock);
 
-	qcom->pm_suspended = false;
-
-	return 0;
+	return ret;
 }
 
 static int __maybe_unused dwc3_qcom_runtime_suspend(struct device *dev)
@@ -929,7 +1448,37 @@ static struct platform_driver dwc3_qcom_driver = {
 	},
 };
 
-module_platform_driver(dwc3_qcom_driver);
+static const struct of_device_id kalama_of_match[] = {
+	{ .compatible = "qcom,dwc-usb3-msm" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, kalama_of_match);
+
+static struct platform_driver kalama_driver = {
+	.probe = dwc3_qcom_probe,
+	.remove = dwc3_qcom_remove,
+	.driver = {
+		.name = "msm-dwc3",
+		.of_match_table = kalama_of_match,
+		.dev_groups = kalama_groups,
+		.pm = &dwc3_qcom_dev_pm_ops,
+	},
+};
+
+static struct platform_driver * const dwc3_qcom_drivers[] = {
+	&dwc3_qcom_driver, &kalama_driver,
+};
+static int __init dwc3_qcom_init(void)
+{
+	return platform_register_drivers(dwc3_qcom_drivers, ARRAY_SIZE(dwc3_qcom_drivers));
+}
+module_init(dwc3_qcom_init);
+
+static void __exit dwc3_qcom_exit(void)
+{
+	platform_unregister_drivers(dwc3_qcom_drivers, ARRAY_SIZE(dwc3_qcom_drivers));
+}
+module_exit(dwc3_qcom_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("DesignWare DWC3 QCOM legacy glue Driver");

@@ -1120,6 +1120,7 @@ static struct qcom_icc_node qns_gemnoc_sf = {
 static struct qcom_icc_bcm bcm_acv = {
 	.name = "ACV",
 	.enable_mask = 0x8,
+	.perf_mode_mask = 0x2,
 	.num_nodes = 1,
 	.nodes = { &ebi },
 };
@@ -1610,7 +1611,37 @@ static const struct qcom_icc_desc sm8550_system_noc = {
 	.num_bcms = ARRAY_SIZE(system_noc_bcms),
 };
 
+#include "kalama-hlos.h"
+
 static const struct of_device_id qnoc_of_match[] = {
+	{ .compatible = "qcom,kalama-aggre1_noc",
+	  .data = &kalama_aggre1_noc },
+	{ .compatible = "qcom,kalama-aggre2_noc",
+	  .data = &kalama_aggre2_noc },
+	{ .compatible = "qcom,kalama-clk_virt",
+	  .data = &kalama_clk_virt },
+	{ .compatible = "qcom,kalama-cnoc_cfg",
+	  .data = &kalama_cnoc_cfg },
+	{ .compatible = "qcom,kalama-cnoc_main",
+	  .data = &kalama_cnoc_main },
+	{ .compatible = "qcom,kalama-gem_noc",
+	  .data = &kalama_gem_noc },
+	{ .compatible = "qcom,kalama-lpass_ag_noc",
+	  .data = &kalama_lpass_ag_noc },
+	{ .compatible = "qcom,kalama-lpass_lpiaon_noc",
+	  .data = &kalama_lpass_lpiaon_noc },
+	{ .compatible = "qcom,kalama-lpass_lpicx_noc",
+	  .data = &kalama_lpass_lpicx_noc },
+	{ .compatible = "qcom,kalama-mc_virt",
+	  .data = &kalama_mc_virt },
+	{ .compatible = "qcom,kalama-mmss_noc",
+	  .data = &kalama_mmss_noc },
+	{ .compatible = "qcom,kalama-nsp_noc",
+	  .data = &kalama_nsp_noc },
+	{ .compatible = "qcom,kalama-pcie_anoc",
+	  .data = &kalama_pcie_anoc },
+	{ .compatible = "qcom,kalama-system_noc",
+	  .data = &kalama_system_noc },
 	{ .compatible = "qcom,sm8550-aggre1-noc",
 	  .data = &sm8550_aggre1_noc},
 	{ .compatible = "qcom,sm8550-aggre2-noc",

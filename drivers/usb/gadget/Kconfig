@@ -381,6 +381,30 @@ config USB_CONFIGFS_F_LB_SS
 	  test software, like the "usbtest" driver, to put your hardware
 	  and its driver through a basic set of functional tests.
 
+config USB_F_CCID
+	tristate "USB smart-card CCID function"
+	depends on USB_CONFIGFS
+
+config USB_F_CDEV
+	tristate "Qualcomm USB serial character function"
+	depends on USB_CONFIGFS
+
+config USB_F_DIAG
+	tristate "Qualcomm USB diagnostic channel"
+	depends on USB_CONFIGFS
+
+config USB_F_AUDIO_SRC
+	tristate "Android accessory audio source"
+	depends on ANDROID_USB_CONFIGFS_UEVENT && SND_PCM
+
+config USB_F_GSI
+	tristate "Qualcomm IPA GSI tethering and modem data"
+	depends on USB_CONFIGFS && USB_DWC3_QCOM_GSI && IPA3 && USB_F_RNDIS
+
+config USB_F_QDSS
+	tristate "Qualcomm software QDSS trace gadget"
+	depends on USB_CONFIGFS
+
 config USB_CONFIGFS_F_FS
 	bool "Function filesystem (FunctionFS)"
 	depends on USB_CONFIGFS

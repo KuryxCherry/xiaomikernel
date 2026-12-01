@@ -3923,12 +3923,19 @@ static int llcc_update_act_ctrl(u32 sid,
 		return ret;
 
 	if (drv_data->version >= LLCC_VERSION_4_1_0_0) {
-		regmap = drv_data->bcast_and_regmap ?: drv_data->bcast_regmap;
-		ret = regmap_read_poll_timeout(regmap, status_reg,
-				      slice_status, (slice_status & ACT_COMPLETE),
-				      0, LLCC_STATUS_READ_DELAY);
-		if (ret)
-			return ret;
+		unsigned int i, count = drv_data->bcast_and_regmap ? 1 : drv_data->num_banks;
+
+		/* A broadcast OR read can report completion when just one bank
+		 * finished. Check each bank if there is no broadcast AND window.
+		 */
+		for (i = 0; i < count; i++) {
+			regmap = drv_data->bcast_and_regmap ?: drv_data->regmaps[i];
+			ret = regmap_read_poll_timeout(regmap, status_reg, slice_status,
+						       slice_status & ACT_COMPLETE,
+						       0, LLCC_STATUS_READ_DELAY);
+			if (ret)
+				return ret;
+		}
 	}
 
 	ret = regmap_read_poll_timeout(drv_data->bcast_regmap, status_reg,
@@ -4401,6 +4408,11 @@ static void qcom_llcc_remove(struct platform_device *pdev)
 	drv_data = ERR_PTR(-ENODEV);
 }
 
+static void qcom_llcc_unregister_edac(void *data)
+{
+	platform_device_unregister(data);
+}
+
 static struct regmap *qcom_llcc_init_mmio(struct platform_device *pdev, u8 index,
 					  const char *name)
 {
@@ -4509,20 +4521,52 @@ static int qcom_llcc_probe(struct platform_device *pdev)
 
 	drv_data->version = version;
 
-	/* Applicable only when drv_data->version >= 4.1 */
-	if (drv_data->version >= LLCC_VERSION_4_1_0_0) {
+	/* The broadcast AND window is optional on LLCC v4.1 and later. */
+	if (drv_data->version >= LLCC_VERSION_4_1_0_0 &&
+	    platform_get_resource(pdev, IORESOURCE_MEM, i + 1)) {
 		drv_data->bcast_and_regmap = qcom_llcc_init_mmio(pdev, i + 1, "llcc_broadcast_and_base");
 		if (IS_ERR(drv_data->bcast_and_regmap)) {
 			ret = PTR_ERR(drv_data->bcast_and_regmap);
-			if (ret == -EINVAL)
-				drv_data->bcast_and_regmap = NULL;
-			else
-				goto err;
+			goto err;
 		}
 	}
 
 	llcc_cfg = cfg->sct_data;
 	sz = cfg->size;
+	drv_data->edac_reg_offset = cfg->edac_reg_offset;
+	if (of_device_is_compatible(dev->of_node, "qcom,kalama-llcc")) {
+		struct llcc_edac_reg_offset *edac;
+		struct llcc_slice_config *slices;
+
+		/* Kalama uses the earlier v2.1 Data RAM syndrome register layout. */
+		edac = devm_kmemdup(dev, cfg->edac_reg_offset, sizeof(*edac), GFP_KERNEL);
+		if (!edac) {
+			ret = -ENOMEM;
+			goto err;
+		}
+		edac->drp_ecc_error_status0 = 0x52044;
+		edac->drp_ecc_error_status1 = 0x52048;
+		edac->drp_ecc_sb_err_syn0 = 0x5204c;
+		edac->drp_ecc_db_err_syn0 = 0x52070;
+		drv_data->edac_reg_offset = edac;
+
+		/* The Kalama island firmware requires exclusive ways for
+		 * ISLAND1 and ISLAND4 across AP power collapse.
+		 */
+		slices = devm_kmemdup(dev, llcc_cfg, array_size(sz, sizeof(*slices)), GFP_KERNEL);
+		if (!slices) {
+			ret = -ENOMEM;
+			goto err;
+		}
+		for (i = 0; i < sz; i++) {
+			if (slices[i].usecase_id == LLCC_ISLAND1 ||
+			    slices[i].usecase_id == LLCC_ISLAND4) {
+				slices[i].res_ways = slices[i].bonus_ways;
+				slices[i].bonus_ways = 0;
+			}
+		}
+		llcc_cfg = slices;
+	}
 
 	for (i = 0; i < sz; i++)
 		if (llcc_cfg[i].slice_id > drv_data->max_slices)
@@ -4537,7 +4581,6 @@ static int qcom_llcc_probe(struct platform_device *pdev)
 
 	drv_data->cfg = llcc_cfg;
 	drv_data->cfg_size = sz;
-	drv_data->edac_reg_offset = cfg->edac_reg_offset;
 	drv_data->ecc_irq_configured = cfg->irq_configured;
 	mutex_init(&drv_data->lock);
 	platform_set_drvdata(pdev, drv_data);
@@ -4558,8 +4601,14 @@ static int qcom_llcc_probe(struct platform_device *pdev)
 		llcc_edac = platform_device_register_data(&pdev->dev,
 						"qcom_llcc_edac", -1, drv_data,
 						sizeof(*drv_data));
-		if (IS_ERR(llcc_edac))
+		if (IS_ERR(llcc_edac)) {
 			dev_err(dev, "Failed to register llcc edac driver\n");
+		} else {
+			ret = devm_add_action_or_reset(dev, qcom_llcc_unregister_edac,
+						       llcc_edac);
+			if (ret)
+				goto err;
+		}
 	}
 
 	return 0;
@@ -4588,6 +4637,7 @@ static const struct of_device_id qcom_llcc_of_match[] = {
 	{ .compatible = "qcom,sm8350-llcc", .data = &sm8350_cfgs },
 	{ .compatible = "qcom,sm8450-llcc", .data = &sm8450_cfgs },
 	{ .compatible = "qcom,sm8550-llcc", .data = &sm8550_cfgs },
+	{ .compatible = "qcom,kalama-llcc", .data = &sm8550_cfgs },
 	{ .compatible = "qcom,sm8650-llcc", .data = &sm8650_cfgs },
 	{ .compatible = "qcom,sm8750-llcc", .data = &sm8750_cfgs },
 	{ .compatible = "qcom,x1e80100-llcc", .data = &x1e80100_cfgs },

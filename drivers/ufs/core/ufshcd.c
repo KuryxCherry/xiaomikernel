@@ -334,6 +334,7 @@ static int ufshcd_clear_tm_cmd(struct ufs_hba *hba, int tag);
 static void ufshcd_hba_exit(struct ufs_hba *hba);
 static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params);
 static int ufshcd_probe_hba(struct ufs_hba *hba, bool init_dev_params);
+static int __ufshcd_setup_clocks(struct ufs_hba *hba, bool on, bool *core_clocks_changed);
 static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on);
 static inline void ufshcd_add_delay_before_dme_cmd(struct ufs_hba *hba);
 static int ufshcd_host_reset_and_restore(struct ufs_hba *hba);
@@ -346,8 +347,8 @@ static inline int ufshcd_config_vreg_hpm(struct ufs_hba *hba,
 					 struct ufs_vreg *vreg);
 static void ufshcd_wb_toggle_buf_flush_during_h8(struct ufs_hba *hba,
 						 bool enable);
-static void ufshcd_hba_vreg_set_lpm(struct ufs_hba *hba);
-static void ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba);
+static int ufshcd_hba_vreg_set_lpm(struct ufs_hba *hba);
+static int ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba);
 
 void ufshcd_enable_irq(struct ufs_hba *hba)
 {
@@ -1004,14 +1005,19 @@ static void ufshcd_enable_run_stop_reg(struct ufs_hba *hba)
  * ufshcd_hba_start - Start controller initialization sequence
  * @hba: per adapter instance
  */
-static inline void ufshcd_hba_start(struct ufs_hba *hba)
+static int ufshcd_hba_start(struct ufs_hba *hba)
 {
 	u32 val = CONTROLLER_ENABLE;
+	int err;
 
-	if (ufshcd_crypto_enable(hba))
-		val |= CRYPTO_GENERAL_ENABLE;
+	err = ufshcd_crypto_enable(hba, &val);
+	if (err) {
+		dev_err(hba->dev, "Failed to restore UFS keyslots: %d\n", err);
+		return err;
+	}
 
 	ufshcd_writel(hba, val, REG_CONTROLLER_ENABLE);
+	return 0;
 }
 
 /**
@@ -1197,6 +1203,7 @@ static int ufshcd_opp_set_rate(struct ufs_hba *hba, unsigned long freq)
  */
 int ufshcd_scale_clks(struct ufs_hba *hba, unsigned long freq, bool scale_up)
 {
+	bool needs_reinit = hba->quirks & UFSHCD_QUIRK_REINIT_ON_CLK_SCALE_FAILURE;
 	int ret = 0;
 	ktime_t start = ktime_get();
 
@@ -1212,18 +1219,29 @@ int ufshcd_scale_clks(struct ufs_hba *hba, unsigned long freq, bool scale_up)
 		goto out;
 
 	ret = ufshcd_vops_clk_scale_notify(hba, scale_up, freq, POST_CHANGE);
-	if (ret) {
+	if (ret && !needs_reinit) {
 		if (hba->use_pm_opp)
 			ufshcd_opp_set_rate(hba,
 					    hba->devfreq->previous_freq);
 		else
 			ufshcd_set_clk_freq(hba, !scale_up);
-		goto out;
 	}
+	if (ret)
+		goto out;
 
 	ufshcd_pm_qos_update(hba, scale_up);
 
 out:
+	/*
+	 * PRE_CHANGE can enter Hibern8 or update UniPro timers before the
+	 * clock provider runs. A bare rate change cannot undo either step.
+	 * While recovering, the stopped HBA has no active link to repair.
+	 */
+	if (ret && needs_reinit && ufshcd_is_hba_active(hba)) {
+		guard(spinlock_irqsave)(hba->host->host_lock);
+		ufshcd_set_link_broken(hba);
+		ufshcd_schedule_eh_work(hba);
+	}
 	trace_ufshcd_profile_clk_scaling(hba,
 			(scale_up ? "up" : "down"),
 			ktime_to_us(ktime_sub(ktime_get(), start)), ret);
@@ -1303,7 +1321,9 @@ static int ufshcd_wait_for_pending_cmds(struct ufs_hba *hba,
 	bool timeout = false, do_last_check = false;
 	ktime_t start;
 
-	ufshcd_hold(hba);
+	ret = ufshcd_hold_checked(hba);
+	if (ret)
+		return ret;
 	/*
 	 * Wait for all the outstanding tasks/transfer requests.
 	 * Verify by checking the doorbell registers are clear.
@@ -1467,20 +1487,17 @@ static int ufshcd_clock_scaling_prepare(struct ufs_hba *hba, u64 timeout_us)
 	down_write(&hba->clk_scaling_lock);
 	blk_mq_quiesce_tagset(&hba->host->tag_set);
 
-	if (!hba->clk_scaling.is_allowed ||
-	    ufshcd_wait_for_pending_cmds(hba, timeout_us)) {
-		ret = -EBUSY;
+	ret = -EBUSY;
+	if (hba->clk_scaling.is_allowed &&
+	    !ufshcd_wait_for_pending_cmds(hba, timeout_us))
+		ret = ufshcd_hold_checked(hba);
+	if (ret) {
 		blk_mq_unquiesce_tagset(&hba->host->tag_set);
 		up_write(&hba->clk_scaling_lock);
 		mutex_unlock(&hba->wb_mutex);
 		mutex_unlock(&hba->host->scan_mutex);
-		goto out;
 	}
 
-	/* let's not get into low power until clock scaling is completed */
-	ufshcd_hold(hba);
-
-out:
 	return ret;
 }
 
@@ -1530,7 +1547,7 @@ static int ufshcd_devfreq_scale(struct ufs_hba *hba, unsigned long freq,
 
 	ret = ufshcd_scale_clks(hba, freq, scale_up);
 	if (ret) {
-		if (!scale_up)
+		if (!scale_up && !ufshcd_is_link_broken(hba))
 			ufshcd_scale_gear(hba, old_gear, true);
 		goto out_unprepare;
 	}
@@ -1539,10 +1556,17 @@ static int ufshcd_devfreq_scale(struct ufs_hba *hba, unsigned long freq,
 	if (scale_up) {
 		ret = ufshcd_scale_gear(hba, new_gear, true);
 		if (ret) {
-			ufshcd_scale_clks(hba, hba->devfreq->previous_freq,
-					  false);
+			if (!ufshcd_is_link_broken(hba))
+				ufshcd_scale_clks(hba, hba->devfreq->previous_freq, false);
 			goto out_unprepare;
 		}
+	}
+
+	/* Publish the idle policy only after both clock and gear changes succeed. */
+	scoped_guard(spinlock_irqsave, &hba->clk_gating.lock) {
+		if (hba->clk_gating.delay_ms_perf)
+			hba->clk_gating.delay_ms = scale_up ?
+				hba->clk_gating.delay_ms_perf : hba->clk_gating.delay_ms_pwr_save;
 	}
 
 out_unprepare:
@@ -1841,7 +1865,9 @@ static ssize_t ufshcd_clkscale_enable_store(struct device *dev,
 		goto out;
 
 	ufshcd_rpm_get_sync(hba);
-	ufshcd_hold(hba);
+	err = ufshcd_hold_checked(hba);
+	if (err)
+		goto out_rpm;
 
 	hba->clk_scaling.is_enabled = value;
 
@@ -1867,6 +1893,7 @@ static ssize_t ufshcd_clkscale_enable_store(struct device *dev,
 
 out_rel:
 	ufshcd_release(hba);
+out_rpm:
 	ufshcd_rpm_put_sync(hba);
 out:
 	up(&hba->host_sem);
@@ -1928,6 +1955,7 @@ static void ufshcd_exit_clk_scaling(struct ufs_hba *hba)
 
 static void ufshcd_ungate_work(struct work_struct *work)
 {
+	bool core_clks_on = false;
 	int ret;
 	struct ufs_hba *hba = container_of(work, struct ufs_hba,
 			clk_gating.ungate_work);
@@ -1939,8 +1967,19 @@ static void ufshcd_ungate_work(struct work_struct *work)
 			return;
 	}
 
-	ufshcd_hba_vreg_set_hpm(hba);
-	ufshcd_setup_clocks(hba, true);
+	ret = ufshcd_hba_vreg_set_hpm(hba);
+	if (!ret)
+		ret = __ufshcd_setup_clocks(hba, true, &core_clks_on);
+	if (ret && !core_clks_on) {
+		/* Retry a transient provider failure once in this transition. */
+		ret = ufshcd_hba_vreg_set_hpm(hba);
+		if (!ret)
+			ret = __ufshcd_setup_clocks(hba, true, &core_clks_on);
+	}
+	if (ret) {
+		dev_err_ratelimited(hba->dev, "failed to restore clocks: %d\n", ret);
+		goto failed;
+	}
 
 	ufshcd_enable_irq(hba);
 
@@ -1950,33 +1989,58 @@ static void ufshcd_ungate_work(struct work_struct *work)
 		hba->clk_gating.is_suspended = true;
 		if (ufshcd_is_link_hibern8(hba)) {
 			ret = ufshcd_uic_hibern8_exit(hba);
-			if (ret)
+			if (ret) {
 				dev_err(hba->dev, "%s: hibern8 exit failed %d\n",
 					__func__, ret);
-			else
-				ufshcd_set_link_active(hba);
+				hba->clk_gating.is_suspended = false;
+				/* Clocks and IRQ are live; the link needs reset. */
+				core_clks_on = true;
+				goto failed;
+			}
+			ufshcd_set_link_active(hba);
 		}
 		hba->clk_gating.is_suspended = false;
 	}
+	return;
+
+failed:
+	scoped_guard(spinlock_irqsave, &hba->clk_gating.lock) {
+		/* A UIC failure may be a positive UPMCRS status. */
+		WRITE_ONCE(to_hba_priv(hba)->ungate_error, ret < 0 ? ret : -EIO);
+		hba->clk_gating.state = core_clks_on ? CLKS_ON : CLKS_OFF;
+		scoped_guard(spinlock, hba->host->host_lock) {
+			ufshcd_set_link_broken(hba);
+			ufshcd_schedule_eh_work(hba);
+		}
+	}
 }
 
-/**
- * ufshcd_hold - Enable clocks that were gated earlier due to ufshcd_release.
- * Also, exit from hibern8 mode and set the link as active.
- * @hba: per adapter instance
- */
-void ufshcd_hold(struct ufs_hba *hba)
+enum ufs_hold_mode {
+	UFS_HOLD_LEGACY,
+	UFS_HOLD_CHECKED,
+	UFS_HOLD_DISPATCH,
+};
+
+static int __ufshcd_hold(struct ufs_hba *hba, enum ufs_hold_mode mode)
 {
 	bool flush_result;
 	unsigned long flags;
 
 	if (!ufshcd_is_clkgating_allowed(hba) ||
 	    !hba->clk_gating.is_initialized)
-		return;
+		return READ_ONCE(to_hba_priv(hba)->ungate_error);
 	spin_lock_irqsave(&hba->clk_gating.lock, flags);
 	hba->clk_gating.active_reqs++;
 
 start:
+	if (to_hba_priv(hba)->ungate_error) {
+		int ret = to_hba_priv(hba)->ungate_error;
+
+		if (mode != UFS_HOLD_LEGACY)
+			hba->clk_gating.active_reqs--;
+		spin_unlock_irqrestore(&hba->clk_gating.lock, flags);
+		return ret;
+	}
 	switch (hba->clk_gating.state) {
 	case CLKS_ON:
 		/*
@@ -1989,10 +2053,12 @@ start:
 		 */
 		if (ufshcd_can_hibern8_during_gating(hba) &&
 		    ufshcd_is_link_hibern8(hba)) {
+			if (mode == UFS_HOLD_DISPATCH)
+				goto requeue;
 			spin_unlock_irqrestore(&hba->clk_gating.lock, flags);
 			flush_result = flush_work(&hba->clk_gating.ungate_work);
 			if (hba->clk_gating.is_suspended && !flush_result)
-				return;
+				return 0;
 			spin_lock_irqsave(&hba->clk_gating.lock, flags);
 			goto start;
 		}
@@ -2022,6 +2088,8 @@ start:
 		 */
 		fallthrough;
 	case REQ_CLKS_ON:
+		if (mode == UFS_HOLD_DISPATCH)
+			goto requeue;
 		spin_unlock_irqrestore(&hba->clk_gating.lock, flags);
 		flush_work(&hba->clk_gating.ungate_work);
 		/* Make sure state is CLKS_ON before returning */
@@ -2033,6 +2101,25 @@ start:
 		break;
 	}
 	spin_unlock_irqrestore(&hba->clk_gating.lock, flags);
+	return 0;
+
+requeue:
+	/* Leave the blk-mq dispatch section so quiesce can make progress. */
+	hba->clk_gating.active_reqs--;
+	spin_unlock_irqrestore(&hba->clk_gating.lock, flags);
+	return -EAGAIN;
+}
+
+int ufshcd_hold_checked(struct ufs_hba *hba)
+{
+	return __ufshcd_hold(hba, UFS_HOLD_CHECKED);
+}
+EXPORT_SYMBOL_GPL(ufshcd_hold_checked);
+
+void ufshcd_hold(struct ufs_hba *hba)
+{
+	/* Legacy callers pair this reference with ufshcd_release(). */
+	__ufshcd_hold(hba, UFS_HOLD_LEGACY);
 }
 EXPORT_SYMBOL_GPL(ufshcd_hold);
 
@@ -2083,10 +2170,13 @@ static void ufshcd_gate_work(struct work_struct *work)
 
 	ufshcd_disable_irq(hba);
 
-	ufshcd_setup_clocks(hba, false);
+	/* A failed clock handoff must keep the HBA supply voted until ungating. */
+	ret = ufshcd_setup_clocks(hba, false);
+	if (!ret)
+		ufshcd_hba_vreg_set_lpm(hba);
+	else
+		dev_err_ratelimited(hba->dev, "failed to gate clocks: %d\n", ret);
 
-	/* Put the host controller in low power mode if possible */
-	ufshcd_hba_vreg_set_lpm(hba);
 	/*
 	 * In case you are here to cancel this work the gating state
 	 * would be marked as REQ_CLKS_ON. In this case keep the state
@@ -2114,7 +2204,7 @@ static void __ufshcd_release(struct ufs_hba *hba)
 	hba->clk_gating.active_reqs--;
 
 	if (hba->clk_gating.active_reqs || hba->clk_gating.is_suspended ||
-	    !hba->clk_gating.is_initialized ||
+	    to_hba_priv(hba)->ungate_error || !hba->clk_gating.is_initialized ||
 	    hba->clk_gating.state == CLKS_OFF)
 		return;
 
@@ -2143,6 +2233,7 @@ static ssize_t ufshcd_clkgate_delay_show(struct device *dev,
 {
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 
+	guard(spinlock_irqsave)(&hba->clk_gating.lock);
 	return sysfs_emit(buf, "%lu\n", hba->clk_gating.delay_ms);
 }
 
@@ -2151,6 +2242,8 @@ void ufshcd_clkgate_delay_set(struct device *dev, unsigned long value)
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 
 	guard(spinlock_irqsave)(&hba->clk_gating.lock);
+	/* An explicit delay takes precedence over both devfreq defaults. */
+	hba->clk_gating.delay_ms_perf = 0;
 	hba->clk_gating.delay_ms = value;
 }
 EXPORT_SYMBOL_GPL(ufshcd_clkgate_delay_set);
@@ -2235,7 +2328,8 @@ static void ufshcd_init_clk_gating(struct ufs_hba *hba)
 
 	hba->clk_gating.state = CLKS_ON;
 
-	hba->clk_gating.delay_ms = 150;
+	if (!hba->clk_gating.delay_ms)
+		hba->clk_gating.delay_ms = hba->clk_gating.delay_ms_perf ?: 150;
 	INIT_DELAYED_WORK(&hba->clk_gating.gate_work, ufshcd_gate_work);
 	INIT_WORK(&hba->clk_gating.ungate_work, ufshcd_ungate_work);
 
@@ -2687,7 +2781,9 @@ int ufshcd_send_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 	if (hba->quirks & UFSHCD_QUIRK_BROKEN_UIC_CMD)
 		return 0;
 
-	ufshcd_hold(hba);
+	ret = ufshcd_hold_checked(hba);
+	if (ret)
+		return ret;
 	mutex_lock(&hba->uic_cmd_mutex);
 	ufshcd_add_delay_before_dme_cmd(hba);
 
@@ -3117,7 +3213,19 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 
 	hba->req_abort_count = 0;
 
-	ufshcd_hold(hba);
+	if (__ufshcd_hold(hba, UFS_HOLD_DISPATCH)) {
+		if (READ_ONCE(hba->ufshcd_state) == UFSHCD_STATE_ERROR) {
+			set_host_byte(cmd, DID_ERROR);
+			scsi_done(cmd);
+			return 0;
+		}
+		return SCSI_MLQUEUE_HOST_BUSY;
+	}
+	if (ufshcd_is_link_broken(hba)) {
+		ufshcd_release(hba);
+		err = SCSI_MLQUEUE_HOST_BUSY;
+		goto out;
+	}
 
 	lrbp = &hba->lrb[tag];
 
@@ -3362,11 +3470,15 @@ retry:
 	return err;
 }
 
-static void ufshcd_dev_man_lock(struct ufs_hba *hba)
+static int ufshcd_dev_man_lock(struct ufs_hba *hba)
 {
-	ufshcd_hold(hba);
+	int ret = ufshcd_hold_checked(hba);
+
+	if (ret)
+		return ret;
 	mutex_lock(&hba->dev_cmd.lock);
 	down_read(&hba->clk_scaling_lock);
+	return 0;
 }
 
 static void ufshcd_dev_man_unlock(struct ufs_hba *hba)
@@ -3497,7 +3609,9 @@ int ufshcd_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
 
 	BUG_ON(!hba);
 
-	ufshcd_dev_man_lock(hba);
+	err = ufshcd_dev_man_lock(hba);
+	if (err)
+		return err;
 
 	ufshcd_init_query(hba, &request, &response, opcode, idn, index,
 			selector);
@@ -3572,7 +3686,9 @@ int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
 		return -EINVAL;
 	}
 
-	ufshcd_dev_man_lock(hba);
+	err = ufshcd_dev_man_lock(hba);
+	if (err)
+		return err;
 
 	ufshcd_init_query(hba, &request, &response, opcode, idn, index,
 			selector);
@@ -3673,7 +3789,9 @@ int ufshcd_query_attr_qword(struct ufs_hba *hba, enum query_opcode opcode,
 		return -EINVAL;
 	}
 
-	ufshcd_dev_man_lock(hba);
+	err = ufshcd_dev_man_lock(hba);
+	if (err)
+		return err;
 
 	ufshcd_init_query(hba, &request, &response, opcode, idn, index, sel);
 
@@ -3734,7 +3852,9 @@ static int __ufshcd_query_descriptor(struct ufs_hba *hba,
 		return -EINVAL;
 	}
 
-	ufshcd_dev_man_lock(hba);
+	err = ufshcd_dev_man_lock(hba);
+	if (err)
+		return err;
 
 	ufshcd_init_query(hba, &request, &response, opcode, idn, index,
 			selector);
@@ -4557,7 +4677,10 @@ out:
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	hba->active_uic_cmd = NULL;
 	hba->uic_async_done = NULL;
-	if (ret && !hba->pm_op_in_progress) {
+	/* The ungate worker publishes its failure before scheduling EH. */
+	if (ret && !hba->pm_op_in_progress &&
+	    !(cmd->command == UIC_CMD_DME_HIBER_EXIT &&
+	      current_work() == &hba->clk_gating.ungate_work)) {
 		ufshcd_set_link_broken(hba);
 		ufshcd_schedule_eh_work(hba);
 	}
@@ -4584,7 +4707,9 @@ int ufshcd_uic_tx_eqtr(struct ufs_hba *hba, int gear)
 	};
 	int ret;
 
-	ufshcd_hold(hba);
+	ret = ufshcd_hold_checked(hba);
+	if (ret)
+		return ret;
 	ret = ufshcd_uic_pwr_ctrl(hba, &uic_cmd);
 	ufshcd_release(hba);
 
@@ -4609,7 +4734,9 @@ int ufshcd_send_bsg_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 	if (hba->quirks & UFSHCD_QUIRK_BROKEN_UIC_CMD)
 		return 0;
 
-	ufshcd_hold(hba);
+	ret = ufshcd_hold_checked(hba);
+	if (ret)
+		return ret;
 	ret = ufshcd_uic_pwr_ctrl(hba, uic_cmd);
 	ufshcd_release(hba);
 
@@ -4643,7 +4770,9 @@ int ufshcd_uic_change_pwr_mode(struct ufs_hba *hba, u8 mode)
 		}
 	}
 
-	ufshcd_hold(hba);
+	ret = ufshcd_hold_checked(hba);
+	if (ret)
+		return ret;
 	ret = ufshcd_uic_pwr_ctrl(hba, &uic_cmd);
 	ufshcd_release(hba);
 
@@ -4657,6 +4786,9 @@ int ufshcd_link_recovery(struct ufs_hba *hba)
 	int ret;
 	unsigned long flags;
 
+	ret = READ_ONCE(to_hba_priv(hba)->ungate_error);
+	if (ret)
+		return ret;
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	hba->ufshcd_state = UFSHCD_STATE_RESET;
 	ufshcd_set_eh_in_progress(hba);
@@ -4752,7 +4884,10 @@ void ufshcd_auto_hibern8_update(struct ufs_hba *hba, u32 ahit)
 	WRITE_ONCE(hba->ahit, ahit);
 	if (!pm_runtime_suspended(&hba->ufs_device_wlun->sdev_gendev)) {
 		ufshcd_rpm_get_sync(hba);
-		ufshcd_hold(hba);
+		if (ufshcd_hold_checked(hba)) {
+			ufshcd_rpm_put_sync(hba);
+			return;
+		}
 		/*
 		 * Serialize with the host driver's AHIT control. Skip the
 		 * register write while the driver has AHIT forced off; the
@@ -5198,7 +5333,7 @@ EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
  */
 static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 {
-	int retry;
+	int retry, ret;
 
 	for (retry = 3; retry > 0; retry--) {
 		if (ufshcd_is_hba_active(hba))
@@ -5208,10 +5343,14 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 		/* UniPro link is disabled at this point */
 		ufshcd_set_link_off(hba);
 
-		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		if (ret)
+			return ret;
 
 		/* start controller initialization sequence */
-		ufshcd_hba_start(hba);
+		ret = ufshcd_hba_start(hba);
+		if (ret)
+			return ret;
 
 		/*
 		 * To initialize a UFS host controller HCE bit must be set to 1.
@@ -5239,9 +5378,7 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 	/* enable UIC related interrupts */
 	ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
 
-	ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
-
-	return 0;
+	return ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
 }
 
 int ufshcd_hba_enable(struct ufs_hba *hba)
@@ -5250,7 +5387,9 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 
 	if (hba->quirks & UFSHCI_QUIRK_BROKEN_HCE) {
 		ufshcd_set_link_off(hba);
-		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		if (ret)
+			return ret;
 
 		/* enable UIC related interrupts */
 		ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
@@ -5266,7 +5405,7 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 			return ret;
 		}
 
-		ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
 	} else {
 		ret = ufshcd_hba_execute_hce(hba);
 	}
@@ -5350,7 +5489,9 @@ static int ufshcd_link_startup(struct ufs_hba *hba)
 
 link_startup:
 	do {
-		ufshcd_vops_link_startup_notify(hba, PRE_CHANGE);
+		ret = ufshcd_vops_link_startup_notify(hba, PRE_CHANGE);
+		if (ret)
+			goto out;
 
 		ret = ufshcd_dme_link_startup(hba);
 
@@ -5434,7 +5575,9 @@ static int ufshcd_verify_dev_init(struct ufs_hba *hba)
 	int err = 0;
 	int retries;
 
-	ufshcd_dev_man_lock(hba);
+	err = ufshcd_dev_man_lock(hba);
+	if (err)
+		return err;
 
 	for (retries = NOP_OUT_RETRIES; retries > 0; retries--) {
 		err = ufshcd_exec_dev_cmd(hba, DEV_CMD_TYPE_NOP,
@@ -6795,8 +6938,65 @@ static void ufshcd_clk_scaling_suspend(struct ufs_hba *hba, bool suspend)
 	}
 }
 
-static void ufshcd_err_handling_prepare(struct ufs_hba *hba)
+static void ufshcd_host_unavailable(struct ufs_hba *hba, int err)
 {
+	guard(spinlock_irqsave)(&hba->clk_gating.lock);
+	WRITE_ONCE(to_hba_priv(hba)->ungate_error, err);
+	scoped_guard(spinlock, hba->host->host_lock) {
+		ufshcd_set_link_broken(hba);
+		hba->ufshcd_state = UFSHCD_STATE_ERROR;
+	}
+}
+
+/* Only the EH worker can reopen access after an unsuccessful ungate. */
+static int ufshcd_recover_ungate(struct ufs_hba *hba)
+{
+	bool core_clks_on = false;
+	int ret = READ_ONCE(to_hba_priv(hba)->ungate_error);
+
+	if (!ret)
+		return 0;
+	if (READ_ONCE(hba->ufshcd_state) == UFSHCD_STATE_ERROR)
+		return ret;
+
+	flush_work(&hba->clk_gating.ungate_work);
+	if (!hba->ufs_device_wlun || !hba->is_powered || hba->shutting_down) {
+		ret = -ENODEV;
+		goto failed;
+	}
+
+	/* A failed Hibern8 EXIT already restored the bus clocks and IRQ. */
+	if (hba->clk_gating.state != CLKS_ON || !hba->is_irq_enabled) {
+		/* A broken link no longer satisfies the Hibern8 power-vote predicate. */
+		ret = ufshcd_setup_hba_vreg(hba, true);
+		if (ret)
+			goto failed;
+		ret = __ufshcd_setup_clocks(hba, true, &core_clks_on);
+		if (ret && !core_clks_on)
+			goto failed;
+	}
+
+	/*
+	 * The bus clocks are live. A remaining POST_CHANGE link-clock error
+	 * is handled by the controller reset, without sending Hibern8 EXIT.
+	 */
+	scoped_guard(spinlock_irqsave, &hba->clk_gating.lock) {
+		hba->clk_gating.state = CLKS_ON;
+		WRITE_ONCE(to_hba_priv(hba)->ungate_error, 0);
+	}
+	return 0;
+
+failed:
+	ufshcd_host_unavailable(hba, ret);
+	dev_err(hba->dev, "cannot power host for error recovery: %d\n", ret);
+	return ret;
+}
+
+static int ufshcd_err_handling_prepare(struct ufs_hba *hba)
+{
+	enum ufs_pm_op pm_op;
+	int ret;
+
 	/*
 	 * A WLUN resume failure could potentially lead to the HBA being
 	 * runtime suspended, so take an extra reference on hba->dev.
@@ -6805,25 +7005,35 @@ static void ufshcd_err_handling_prepare(struct ufs_hba *hba)
 	ufshcd_rpm_get_sync(hba);
 	if (pm_runtime_status_suspended(&hba->ufs_device_wlun->sdev_gendev) ||
 	    hba->is_sys_suspended) {
-		enum ufs_pm_op pm_op;
-
-		/*
-		 * Don't assume anything of resume, if
-		 * resume fails, irq and clocks can be OFF, and powers
-		 * can be OFF or in LPM.
-		 */
-		ufshcd_setup_hba_vreg(hba, true);
-		ufshcd_enable_irq(hba);
-		ufshcd_setup_vreg(hba, true);
-		ufshcd_config_vreg_hpm(hba, hba->vreg_info.vccq);
-		ufshcd_config_vreg_hpm(hba, hba->vreg_info.vccq2);
-		ufshcd_hold(hba);
-		if (!ufshcd_is_clkgating_allowed(hba))
-			ufshcd_setup_clocks(hba, true);
+		ret = ufshcd_setup_hba_vreg(hba, true);
+		if (ret)
+			goto out_pm;
+		ret = ufshcd_setup_vreg(hba, true);
+		if (ret)
+			goto out_pm;
+		ret = ufshcd_config_vreg_hpm(hba, hba->vreg_info.vccq);
+		if (ret)
+			goto out_pm;
+		ret = ufshcd_config_vreg_hpm(hba, hba->vreg_info.vccq2);
+		if (ret)
+			goto out_pm;
+		ret = ufshcd_hold_checked(hba);
+		if (ret)
+			goto out_pm;
+		if (!ufshcd_is_clkgating_allowed(hba)) {
+			ret = ufshcd_setup_clocks(hba, true);
+			if (ret)
+				goto out_release;
+		}
 		pm_op = hba->is_sys_suspended ? UFS_SYSTEM_PM : UFS_RUNTIME_PM;
-		ufshcd_vops_resume(hba, pm_op);
+		ret = ufshcd_vops_resume(hba, pm_op);
+		if (ret)
+			goto out_release;
+		ufshcd_enable_irq(hba);
 	} else {
-		ufshcd_hold(hba);
+		ret = ufshcd_hold_checked(hba);
+		if (ret)
+			goto out_pm;
 		if (ufshcd_is_clkscaling_supported(hba) &&
 		    hba->clk_scaling.is_enabled)
 			ufshcd_suspend_clkscaling(hba);
@@ -6832,6 +7042,14 @@ static void ufshcd_err_handling_prepare(struct ufs_hba *hba)
 	/* Wait for ongoing ufshcd_queuecommand() calls to finish. */
 	blk_mq_quiesce_tagset(&hba->host->tag_set);
 	cancel_work_sync(&hba->eeh_work);
+	return 0;
+
+out_release:
+	ufshcd_release(hba);
+out_pm:
+	ufshcd_rpm_put(hba);
+	pm_runtime_put(hba->dev);
+	return ret;
 }
 
 static void ufshcd_err_handling_unprepare(struct ufs_hba *hba)
@@ -6978,7 +7196,7 @@ static void ufshcd_err_handler(struct work_struct *work)
 	unsigned long flags;
 	bool needs_restore;
 	bool needs_reset;
-	int pmc_err;
+	int pmc_err, ret;
 
 	hba = container_of(work, struct ufs_hba, eh_work);
 
@@ -6988,6 +7206,9 @@ static void ufshcd_err_handler(struct work_struct *work)
 		 hba->is_powered, hba->shutting_down, hba->saved_err,
 		 hba->saved_uic_err, hba->force_reset,
 		 ufshcd_is_link_broken(hba) ? "; link is broken" : "");
+
+	if (ufshcd_recover_ungate(hba))
+		return;
 
 	if (hba->ufs_device_wlun) {
 		/*
@@ -7017,7 +7238,15 @@ static void ufshcd_err_handler(struct work_struct *work)
 	}
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
-	ufshcd_err_handling_prepare(hba);
+	ret = ufshcd_err_handling_prepare(hba);
+	if (ret && READ_ONCE(to_hba_priv(hba)->ungate_error) &&
+	    !ufshcd_recover_ungate(hba))
+		ret = ufshcd_err_handling_prepare(hba);
+	if (ret) {
+		ufshcd_host_unavailable(hba, ret);
+		up(&hba->host_sem);
+		return;
+	}
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	ufshcd_set_eh_in_progress(hba);
@@ -7574,7 +7803,11 @@ static int __ufshcd_issue_tm_cmd(struct ufs_hba *hba,
 		return PTR_ERR(req);
 
 	req->end_io_data = &wait;
-	ufshcd_hold(hba);
+	err = ufshcd_hold_checked(hba);
+	if (err) {
+		blk_mq_free_request(req);
+		return err;
+	}
 
 	spin_lock_irqsave(host->host_lock, flags);
 
@@ -7788,7 +8021,9 @@ int ufshcd_exec_raw_upiu_cmd(struct ufs_hba *hba,
 		cmd_type = DEV_CMD_TYPE_NOP;
 		fallthrough;
 	case UPIU_TRANSACTION_QUERY_REQ:
-		ufshcd_dev_man_lock(hba);
+		err = ufshcd_dev_man_lock(hba);
+		if (err)
+			return err;
 		err = ufshcd_issue_devman_upiu_cmd(hba, req_upiu, rsp_upiu,
 						   desc_buff, buff_len,
 						   cmd_type, desc_op);
@@ -7853,7 +8088,9 @@ int ufshcd_advanced_rpmb_req_handler(struct ufs_hba *hba, struct utp_upiu_req *r
 	int ehs = (hba->capabilities & MASK_EHSLUTRD_SUPPORTED) ? 2 : 0;
 
 	/* Protects use of hba->reserved_slot. */
-	ufshcd_dev_man_lock(hba);
+	err = ufshcd_dev_man_lock(hba);
+	if (err)
+		return err;
 
 	ufshcd_setup_dev_cmd(hba, lrbp, DEV_CMD_TYPE_RPMB, UFS_UPIU_RPMB_WLUN, tag);
 
@@ -8073,7 +8310,8 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
 	int err = FAILED;
 	u32 reg;
 
-	ufshcd_hold(hba);
+	if (ufshcd_hold_checked(hba))
+		return FAILED;
 
 	if (!hba->mcq_enabled) {
 		reg = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
@@ -8210,8 +8448,11 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
 	hba->silence_err_logs = false;
 
 	/* scale up clocks to max frequency before full reinitialization */
-	if (ufshcd_is_clkscaling_supported(hba))
-		ufshcd_scale_clks(hba, ULONG_MAX, true);
+	if (ufshcd_is_clkscaling_supported(hba)) {
+		err = ufshcd_scale_clks(hba, ULONG_MAX, true);
+		if (err && (hba->quirks & UFSHCD_QUIRK_REINIT_ON_CLK_SCALE_FAILURE))
+			goto out;
+	}
 
 	err = ufshcd_hba_enable(hba);
 
@@ -8225,6 +8466,7 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
 		ufshcd_process_probe_result(hba, probe_start, err);
 	}
 
+out:
 	if (err)
 		dev_err(hba->dev, "%s: Host init failed %d\n", __func__, err);
 	ufshcd_update_evt_hist(hba, UFS_EVT_HOST_RESET, (u32)err);
@@ -9477,7 +9719,7 @@ static const struct attribute_group *ufshcd_driver_groups[] = {
 	NULL,
 };
 
-static struct ufs_hba_variant_params ufs_hba_vps = {
+static const struct ufs_hba_variant_params ufs_hba_vps = {
 	.hba_enable_delay_us		= 1000,
 	.wb_flush_threshold		= UFS_WB_BUF_REMAIN_PERCENT(40),
 	.devfreq_profile.polling_ms	= 100,
@@ -9677,7 +9919,7 @@ static int ufshcd_init_hba_vreg(struct ufs_hba *hba)
 	return ufshcd_get_vreg(hba->dev, info->vdd_hba);
 }
 
-static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
+static int __ufshcd_setup_clocks(struct ufs_hba *hba, bool on, bool *core_clocks_changed)
 {
 	int ret = 0;
 	struct ufs_clk_info *clki;
@@ -9719,6 +9961,8 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
 		}
 	}
 
+	if (core_clocks_changed)
+		*core_clocks_changed = true;
 	ret = ufshcd_vops_setup_clocks(hba, on, POST_CHANGE);
 	if (ret)
 		return ret;
@@ -9728,8 +9972,11 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
 out:
 	if (ret) {
 		list_for_each_entry(clki, head, list) {
-			if (!IS_ERR_OR_NULL(clki->clk) && clki->enabled)
-				clk_disable_unprepare(clki->clk);
+			if (IS_ERR_OR_NULL(clki->clk) || !clki->enabled ||
+			    (ufshcd_is_link_active(hba) && clki->keep_link_active))
+				continue;
+			clk_disable_unprepare(clki->clk);
+			clki->enabled = false;
 		}
 	} else if (!ret && on && hba->clk_gating.is_initialized) {
 		scoped_guard(spinlock_irqsave, &hba->clk_gating.lock)
@@ -9743,6 +9990,11 @@ out:
 			(on ? "on" : "off"),
 			ktime_to_us(ktime_sub(ktime_get(), start)), ret);
 	return ret;
+}
+
+static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
+{
+	return __ufshcd_setup_clocks(hba, on, NULL);
 }
 
 static enum ufs_ref_clk_freq ufshcd_parse_ref_clk_property(struct ufs_hba *hba)
@@ -9909,7 +10161,19 @@ static void ufshcd_hba_exit(struct ufs_hba *hba)
 		ufs_debugfs_hba_exit(hba);
 		ufshcd_variant_hba_exit(hba);
 		ufshcd_setup_vreg(hba, false);
-		ufshcd_setup_clocks(hba, false);
+		if (READ_ONCE(to_hba_priv(hba)->ungate_error)) {
+			struct ufs_clk_info *clki;
+
+			/* The HCI is inaccessible. Drop outstanding CCF votes directly. */
+			list_for_each_entry(clki, &hba->clk_list_head, list) {
+				if (!clki->enabled)
+					continue;
+				clk_disable_unprepare(clki->clk);
+				clki->enabled = false;
+			}
+		} else {
+			ufshcd_setup_clocks(hba, false);
+		}
 		ufshcd_setup_hba_vreg(hba, false);
 		hba->is_powered = false;
 		ufs_put_device_desc(hba);
@@ -10111,7 +10375,6 @@ static void ufshcd_vreg_set_lpm(struct ufs_hba *hba)
 			     hba->vcc_off_delay_us + 100);
 }
 
-#ifdef CONFIG_PM
 static int ufshcd_vreg_set_hpm(struct ufs_hba *hba)
 {
 	bool vcc_on = false;
@@ -10151,18 +10414,19 @@ out:
 
 	return ret;
 }
-#endif /* CONFIG_PM */
 
-static void ufshcd_hba_vreg_set_lpm(struct ufs_hba *hba)
+static int ufshcd_hba_vreg_set_lpm(struct ufs_hba *hba)
 {
 	if (ufshcd_is_link_off(hba) || ufshcd_can_aggressive_pc(hba))
-		ufshcd_setup_hba_vreg(hba, false);
+		return ufshcd_setup_hba_vreg(hba, false);
+	return 0;
 }
 
-static void ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba)
+static int ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba)
 {
 	if (ufshcd_is_link_off(hba) || ufshcd_can_aggressive_pc(hba))
-		ufshcd_setup_hba_vreg(hba, true);
+		return ufshcd_setup_hba_vreg(hba, true);
+	return 0;
 }
 
 static int __ufshcd_wl_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
@@ -10188,7 +10452,11 @@ static int __ufshcd_wl_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	 * If we can't transition into any of the low power modes
 	 * just gate the clocks.
 	 */
-	ufshcd_hold(hba);
+	ret = ufshcd_hold_checked(hba);
+	if (ret) {
+		hba->pm_op_in_progress = false;
+		return ret;
+	}
 	hba->clk_gating.is_suspended = true;
 
 	if (ufshcd_is_clkscaling_supported(hba))
@@ -10355,6 +10623,10 @@ static int __ufshcd_wl_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	int ret;
 	enum uic_link_state old_link_state = hba->uic_link_state;
+
+	ret = READ_ONCE(to_hba_priv(hba)->ungate_error);
+	if (ret)
+		return ret;
 
 	hba->pm_op_in_progress = true;
 
@@ -10561,7 +10833,13 @@ out:
  */
 static int ufshcd_suspend(struct ufs_hba *hba)
 {
-	int ret;
+	struct ufs_clk_info *clki;
+	bool core_clks_off = false;
+	int ret, restore;
+
+	ret = READ_ONCE(to_hba_priv(hba)->ungate_error);
+	if (ret)
+		return ret;
 
 	if (!hba->is_powered)
 		return 0;
@@ -10570,11 +10848,9 @@ static int ufshcd_suspend(struct ufs_hba *hba)
 	 * host controller transaction expected till resume.
 	 */
 	ufshcd_disable_irq(hba);
-	ret = ufshcd_setup_clocks(hba, false);
-	if (ret) {
-		ufshcd_enable_irq(hba);
-		goto out;
-	}
+	ret = __ufshcd_setup_clocks(hba, false, &core_clks_off);
+	if (ret)
+		goto restore_clocks;
 	if (ufshcd_is_clkgating_allowed(hba)) {
 		hba->clk_gating.state = CLKS_OFF;
 		trace_ufshcd_clk_gating(hba,
@@ -10582,12 +10858,34 @@ static int ufshcd_suspend(struct ufs_hba *hba)
 	}
 
 	ufshcd_vreg_set_lpm(hba);
-	/* Put the host controller in low power mode if possible */
-	ufshcd_hba_vreg_set_lpm(hba);
+	ret = ufshcd_hba_vreg_set_lpm(hba);
+	if (ret) {
+		restore = ufshcd_vreg_set_hpm(hba);
+		if (restore)
+			dev_err(hba->dev, "failed to restore device supplies: %d\n", restore);
+		goto restore_clocks;
+	}
 	ufshcd_pm_qos_update(hba, false);
+	return 0;
+
+restore_clocks:
+	/* The variant may already have released one of the shared clock votes. */
+	list_for_each_entry(clki, &hba->clk_list_head, list) {
+		if (!IS_ERR_OR_NULL(clki->clk) && !clki->enabled) {
+			core_clks_off = true;
+			break;
+		}
+	}
+	if (core_clks_off) {
+		restore = ufshcd_setup_clocks(hba, true);
+		if (restore) {
+			dev_err(hba->dev, "failed to restore clocks: %d\n", restore);
+			goto out;
+		}
+	}
+	ufshcd_enable_irq(hba);
 out:
-	if (ret)
-		ufshcd_update_evt_hist(hba, UFS_EVT_SUSPEND_ERR, (u32)ret);
+	ufshcd_update_evt_hist(hba, UFS_EVT_SUSPEND_ERR, (u32)ret);
 	return ret;
 }
 
@@ -10605,10 +10903,16 @@ static int ufshcd_resume(struct ufs_hba *hba)
 {
 	int ret;
 
+	ret = READ_ONCE(to_hba_priv(hba)->ungate_error);
+	if (ret)
+		return ret;
+
 	if (!hba->is_powered)
 		return 0;
 
-	ufshcd_hba_vreg_set_hpm(hba);
+	ret = ufshcd_hba_vreg_set_hpm(hba);
+	if (ret)
+		goto out;
 	ret = ufshcd_vreg_set_hpm(hba);
 	if (ret)
 		goto out;
@@ -10794,9 +11098,11 @@ void ufshcd_remove(struct ufs_hba *hba)
 	blk_mq_free_tag_set(&hba->tmf_tag_set);
 	if (hba->scsi_host_added)
 		scsi_remove_host(hba->host);
-	/* disable interrupts */
-	ufshcd_disable_intr(hba, hba->intr_mask);
-	ufshcd_hba_stop(hba);
+	if (!ufshcd_hold_checked(hba)) {
+		ufshcd_disable_intr(hba, hba->intr_mask);
+		ufshcd_hba_stop(hba);
+		ufshcd_release(hba);
+	}
 	ufshcd_hba_exit(hba);
 }
 EXPORT_SYMBOL_GPL(ufshcd_remove);
@@ -11039,7 +11345,8 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	hba->mmio_base = mmio_base;
 	hba->irq = irq;
-	hba->vps = &ufs_hba_vps;
+	hba->vps = &to_hba_priv(hba)->variant_params;
+	*hba->vps = ufs_hba_vps;
 
 	/*
 	 * Initialize clk_gating.lock early since it is being used in
@@ -11152,7 +11459,9 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	ufshcd_init_clk_gating(hba);
 
 	/* Released by ufshcd_async_scan(), or by out_release on failure. */
-	ufshcd_hold(hba);
+	err = ufshcd_hold_checked(hba);
+	if (err)
+		goto out_disable;
 
 	ufshcd_init_clk_scaling(hba);
 

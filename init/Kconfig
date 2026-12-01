@@ -549,6 +549,7 @@ source "kernel/irq/Kconfig"
 source "kernel/time/Kconfig"
 source "kernel/bpf/Kconfig"
 source "kernel/Kconfig.preempt"
+source "kernel/sched/walt/Kconfig"
 
 menu "CPU/Task time and stats accounting"
 
@@ -664,6 +665,13 @@ config BSD_PROCESS_ACCT_V3
 	  with previous v0/v1/v2 file formats, so you will need updated tools
 	  for processing it. A preliminary version of these tools is available
 	  at <http://www.gnu.org/software/acct/>.
+
+config MSM_SYSSTATS
+	tristate "Qualcomm system statistics over Generic Netlink"
+	depends on NET && MMU && DMA_SHARED_BUFFER
+	help
+	  Expose the SYSSTATS v2 task, memory and PID queries used by Qualcomm
+	  performance clients.
 
 config TASKSTATS
 	bool "Export task/process statistics through netlink"

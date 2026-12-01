@@ -269,6 +269,8 @@ int mhi_pm_m0_transition(struct mhi_controller *mhi_cntrl)
 	write_lock_irq(&mhi_cntrl->pm_lock);
 	mhi_cntrl->dev_state = MHI_STATE_M0;
 	cur_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M0);
+	if (cur_state == MHI_PM_M0)
+		mhi_bw_send_response(mhi_cntrl);
 	write_unlock_irq(&mhi_cntrl->pm_lock);
 	if (unlikely(cur_state != MHI_PM_M0)) {
 		dev_err(dev, "Unable to transition to M0 state\n");
@@ -525,6 +527,8 @@ skip_mhi_reset:
 			continue;
 		disable_irq(mhi_cntrl->irq[mhi_event->irq]);
 		tasklet_kill(&mhi_event->task);
+		if (mhi_event->data_type == MHI_ER_BW_SCALE)
+			cancel_work_sync(&mhi_event->bw_work);
 	}
 
 	/* Release lock and wait for all pending threads to complete */
@@ -682,6 +686,8 @@ static void mhi_pm_sys_error_transition(struct mhi_controller *mhi_cntrl)
 		if (mhi_event->offload_ev)
 			continue;
 		tasklet_kill(&mhi_event->task);
+		if (mhi_event->data_type == MHI_ER_BW_SCALE)
+			cancel_work_sync(&mhi_event->bw_work);
 	}
 
 	/* Release lock and wait for all pending threads to complete */
@@ -1312,6 +1318,20 @@ int mhi_force_rddm_mode(struct mhi_controller *mhi_cntrl)
 }
 EXPORT_SYMBOL_GPL(mhi_force_rddm_mode);
 
+void mhi_device_get(struct mhi_device *mhi_dev)
+{
+	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
+
+	atomic_inc(&mhi_dev->dev_wake);
+	read_lock_bh(&mhi_cntrl->pm_lock);
+	if (MHI_PM_IN_SUSPEND_STATE(mhi_cntrl->pm_state))
+		mhi_trigger_resume(mhi_cntrl);
+
+	mhi_cntrl->wake_get(mhi_cntrl, true);
+	read_unlock_bh(&mhi_cntrl->pm_lock);
+}
+EXPORT_SYMBOL_GPL(mhi_device_get);
+
 int mhi_device_get_sync(struct mhi_device *mhi_dev)
 {
 	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
@@ -1319,7 +1339,7 @@ int mhi_device_get_sync(struct mhi_device *mhi_dev)
 
 	ret = __mhi_device_get_sync(mhi_cntrl);
 	if (!ret)
-		mhi_dev->dev_wake++;
+		atomic_inc(&mhi_dev->dev_wake);
 
 	return ret;
 }
@@ -1329,7 +1349,7 @@ void mhi_device_put(struct mhi_device *mhi_dev)
 {
 	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
 
-	mhi_dev->dev_wake--;
+	atomic_dec(&mhi_dev->dev_wake);
 	read_lock_bh(&mhi_cntrl->pm_lock);
 	if (MHI_PM_IN_SUSPEND_STATE(mhi_cntrl->pm_state))
 		mhi_trigger_resume(mhi_cntrl);

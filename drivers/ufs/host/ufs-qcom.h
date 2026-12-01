@@ -5,6 +5,7 @@
 #ifndef UFS_QCOM_H_
 #define UFS_QCOM_H_
 
+#include <linux/notifier.h>
 #include <linux/reset-controller.h>
 #include <linux/reset.h>
 #include <soc/qcom/ice.h>
@@ -123,6 +124,9 @@ enum {
 
 	UFS_RD_REG_MCQ				= 0xD00,
 	UFS_MEM_ICE_CFG				= 0x2600,
+	REG_UFS_MEM_ICE_AES_CORES		= 0x2608,
+	REG_UFS_MEM_ICE_STATIC_CORES		= 0x2610,
+	REG_UFS_MEM_ICE_FLOOR_BASE		= 0x2614,
 	REG_UFS_MEM_ICE_CONFIG			= 0x260C,
 	REG_UFS_MEM_ICE_NUM_CORE		= 0x2664,
 
@@ -170,6 +174,11 @@ enum {
 #define TEST_BUS_EN		BIT(18)
 #define TEST_BUS_SEL		GENMASK(22, 19)
 #define UFS_REG_TEST_BUS_EN	BIT(30)
+#define UFS_UTP_SCSI_CHECK_DIS	BIT(31)
+
+/* System, ICE, UniPro and auxiliary clock requests during Auto-Hibern8. */
+#define KALAMA_UFS_AH8_CLK_REQ_MASK	GENMASK(5, 2)
+#define KALAMA_UNUSED_UNIPRO_CGC_EN	GENMASK(12, 11)
 
 /* bit definitions for REG_UFS_CFG2 register */
 #define UAWM_HW_CGC_EN		BIT(0)
@@ -314,6 +323,7 @@ struct ufs_qcom_testbus {
 };
 
 struct gpio_desc;
+struct ufs_qcom_kalama_rails;
 
 struct ufs_qcom_host {
 	struct phy *generic_phy;
@@ -322,13 +332,22 @@ struct ufs_qcom_host {
 	struct clk_bulk_data *clks;
 	u32 num_clks;
 	bool is_lane_clks_enabled;
+	struct ufs_clk_info *unipro_clki;
+	struct ufs_clk_info *ref_clki;
+	int h8_mux_error;
 
 	struct icc_path *icc_ddr;
 	struct icc_path *icc_cpu;
+	const __be32 *icc_vectors;
+	struct ufs_qcom_kalama_rails *rails;
 
 #ifdef CONFIG_SCSI_UFS_CRYPTO
 	struct qcom_ice *ice;
+	struct kalama_ice_allocator *ice_alloc;
+	struct notifier_block vdd_hba_nb;
+	u8 ice_cap_idx[8];
 #endif
+	bool ice_sync_reset_pending;
 	u32 caps;
 	void __iomem *dev_ref_clk_ctrl_mmio;
 	bool is_dev_ref_clk_enabled;

@@ -331,6 +331,11 @@ config SPRD_MBOX
 	  to send message between application processors and MCU. Say Y here if
 	  you want to build the Spreatrum mailbox controller driver.
 
+config QCOM_RIMPS_MBOX
+	tristate "Qualcomm Kalama RIMPS CPUCP doorbells"
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on OF
+
 config QCOM_CPUCP_MBOX
 	tristate "Qualcomm Technologies, Inc. CPUCP mailbox driver"
 	depends on (ARCH_QCOM || COMPILE_TEST) && 64BIT
@@ -338,6 +343,13 @@ config QCOM_CPUCP_MBOX
 	  Qualcomm Technologies, Inc. CPUSS Control Processor (CPUCP) mailbox
 	  controller driver enables communication between AP and CPUCP. Say
 	  Y here if you want to build this driver.
+
+config QCOM_KALAMA_QMP
+	tristate "Qualcomm Kalama shared-memory QMP mailbox"
+	depends on OF && QCOM_SMEM && QCOM_IPCC && QCOM_AOSS_QMP
+	help
+	  Exchange packets with the trusted management engine through SMEM
+	  and an IPCC doorbell on Qualcomm Kalama.
 
 config QCOM_IPCC
 	tristate "Qualcomm Technologies, Inc. IPCC driver"

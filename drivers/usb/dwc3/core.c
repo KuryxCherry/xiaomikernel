@@ -39,6 +39,7 @@
 #include <trace/hooks/dwc3.h>
 
 #include "core.h"
+#include "gadget-gsi.h"
 #include "gadget.h"
 #include "glue.h"
 #include "io.h"
@@ -551,12 +552,18 @@ static int dwc3_alloc_event_buffers(struct dwc3 *dwc, unsigned int length)
 {
 	struct dwc3_event_buffer *evt;
 	unsigned int hw_mode;
+	int ret;
 
 	hw_mode = DWC3_GHWPARAMS0_MODE(dwc->hwparams.hwparams0);
 	if (hw_mode == DWC3_GHWPARAMS0_MODE_HOST) {
 		dwc->ev_buf = NULL;
 		return 0;
 	}
+
+	ret = dwc3_gsi_alloc_events(dwc, length);
+
+	if (ret)
+		return ret;
 
 	evt = dwc3_alloc_one_event_buffer(dwc, length);
 	if (IS_ERR(evt)) {
@@ -594,6 +601,7 @@ int dwc3_event_buffers_setup(struct dwc3 *dwc)
 	/* Clear any stale event */
 	reg = dwc3_readl(dwc, DWC3_GEVNTCOUNT(0));
 	dwc3_writel(dwc, DWC3_GEVNTCOUNT(0), reg);
+	dwc3_gsi_set_events(dwc, true);
 	return 0;
 }
 
@@ -611,6 +619,8 @@ void dwc3_event_buffers_cleanup(struct dwc3 *dwc)
 	reg = dwc3_readl(dwc, DWC3_DSTS);
 	if (!(reg & DWC3_DSTS_DEVCTRLHLT))
 		return;
+
+	dwc3_gsi_set_events(dwc, false);
 
 	evt = dwc->ev_buf;
 
@@ -1597,6 +1607,10 @@ static int dwc3_core_get_phy(struct dwc3 *dwc)
 		}
 	}
 
+	/* The Kalama wrapper has handed the SS lanes to a four-lane DP sink. */
+	if (dwc->ss_lanes_released)
+		return 0;
+
 	for (i = 0; i < dwc->num_usb3_ports; i++) {
 		if (dwc->num_usb3_ports == 1)
 			snprintf(phy_name, sizeof(phy_name), "usb3-phy");
@@ -1748,6 +1762,18 @@ static void dwc3_get_properties(struct dwc3 *dwc)
 	dwc->maximum_speed = usb_get_maximum_speed(dev);
 	dwc->max_ssp_rate = usb_get_maximum_ssp_rate(dev);
 	dwc->dr_mode = usb_get_dr_mode(dev);
+	/* The Kalama wrapper owns the connector and creates one data role at a time. */
+	if ((of_device_is_compatible(dev->of_node, "snps,dwc3") || of_device_is_compatible(dev->of_node, "qcom,dwc3")) &&
+	    dev->parent && of_device_is_compatible(dev->parent->of_node, "qcom,dwc-usb3-msm")) {
+		const struct dwc3_kalama_glue *glue = dev_get_drvdata(dev->parent);
+
+		if (glue) {
+			dwc->dr_mode = glue->child_mode;
+			dwc->ss_lanes_released = glue->usb2_only;
+			if (glue->usb2_only)
+				dwc->maximum_speed = USB_SPEED_HIGH;
+		}
+	}
 	dwc->hsphy_mode = of_usb_get_phy_mode(dev->of_node);
 
 	dwc->sysdev_is_parent = device_property_read_bool(dev,

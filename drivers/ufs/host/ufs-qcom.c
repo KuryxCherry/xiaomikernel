@@ -13,7 +13,9 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
+#include <linux/phy/phy-qcom-ufs.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 #include <linux/reset-controller.h>
 #include <linux/time.h>
 #include <linux/unaligned.h>
@@ -124,6 +126,22 @@ static const struct {
 	[TSTBUS_UNIPRO]   = {256, "TSTBUS_UNIPRO"},
 };
 
+static const struct ufs_qcom_drvdata ufs_qcom_sm8550_drvdata = {
+	.quirks = UFSHCD_QUIRK_BROKEN_LSDBS_CAP,
+	.no_phy_retention = true,
+};
+
+static const struct ufs_qcom_drvdata *ufs_qcom_get_drvdata(struct device *dev)
+{
+	const struct ufs_qcom_drvdata *data = of_device_get_match_data(dev);
+
+	/* Kalama firmware only identifies the host as qcom,ufshc. */
+	if (!data && of_machine_is_compatible("qcom,kalama") &&
+	    of_device_is_compatible(dev->of_node, "qcom,ufshc"))
+		data = &ufs_qcom_sm8550_drvdata;
+	return data;
+}
+
 static void ufs_qcom_get_default_testbus_cfg(struct ufs_qcom_host *host);
 static unsigned long ufs_qcom_opp_freq_to_clk_freq(struct ufs_hba *hba,
 						   unsigned long freq, char *name);
@@ -135,6 +153,101 @@ static struct ufs_qcom_host *rcdev_to_ufs_host(struct reset_controller_dev *rcd)
 }
 
 #ifdef CONFIG_SCSI_UFS_CRYPTO
+enum kalama_ice_alloc_mode {
+	KALAMA_ICE_STATIC,
+	KALAMA_ICE_FLOOR,
+	KALAMA_ICE_INSTANT,
+};
+
+struct kalama_ice_allocator {
+	enum kalama_ice_alloc_mode mode;
+	u32 rx_percent;
+	u32 instant_cores;
+	u32 floor[10][2];
+};
+
+static int kalama_ice_parse_floor(struct device_node *node,
+				  struct kalama_ice_allocator *alloc)
+{
+	/* TX cores, RX cores, write max/min tasks, read max/min tasks. */
+	static const u32 defaults[][6] = {
+		{ 5, 12, 0, 0, 32, 0 }, { 12, 5, 32, 0, 0, 0 },
+		{ 6, 11, 4, 1, 32, 1 }, { 6, 11, 7, 1, 32, 1 },
+		{ 7, 10, 11, 1, 32, 1 }, { 7, 10, 14, 1, 32, 1 },
+		{ 8, 9, 18, 1, 32, 1 }, { 9, 8, 21, 1, 32, 1 },
+		{ 10, 7, 24, 1, 32, 1 }, { 10, 7, 32, 1, 32, 1 },
+	};
+	int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(defaults); i++) {
+		const u32 *v = defaults[i];
+		u32 overrides[6];
+		char prop[8];
+
+		snprintf(prop, sizeof(prop), "g%d", i);
+		if (node && of_property_present(node, prop)) {
+			if (of_property_count_u32_elems(node, prop) != ARRAY_SIZE(overrides) ||
+			    of_property_read_u32_array(node, prop, overrides, ARRAY_SIZE(overrides)))
+				return -EINVAL;
+			for (j = 0; j < ARRAY_SIZE(overrides); j++)
+				if (overrides[j] > U8_MAX)
+					return -ERANGE;
+			v = overrides;
+		}
+		alloc->floor[i][0] = BIT(31) | v[0] << 8 | v[1];
+		alloc->floor[i][1] = v[2] << 24 | v[3] << 16 | v[4] << 8 | v[5];
+	}
+	return 0;
+}
+
+static int ufs_qcom_parse_ice_allocator(struct ufs_qcom_host *host)
+{
+	struct device *dev = host->hba->dev;
+	struct device_node *cfg __free(device_node) = NULL;
+	struct device_node *algo __free(device_node) = NULL;
+	struct kalama_ice_allocator *alloc;
+	u32 cores[4];
+	const char *name = "alg2";
+	int i;
+
+	if (!of_property_present(dev->of_node, "shared-ice-cfg"))
+		return 0;
+
+	cfg = of_parse_phandle(dev->of_node, "shared-ice-cfg", 0);
+	if (!cfg || of_get_available_child_count(cfg) > 1)
+		return -EINVAL;
+	algo = of_get_next_available_child(cfg, NULL);
+	if (algo && of_property_read_string(algo, "alg-name", &name))
+		return -EINVAL;
+	alloc = devm_kzalloc(dev, sizeof(*alloc), GFP_KERNEL);
+	if (!alloc)
+		return -ENOMEM;
+	host->ice_alloc = alloc;
+
+	if (!strcmp(name, "alg2")) {
+		alloc->mode = KALAMA_ICE_FLOOR;
+		return kalama_ice_parse_floor(algo, alloc);
+	}
+	if (!strcmp(name, "alg1")) {
+		alloc->mode = KALAMA_ICE_STATIC;
+		if (of_property_read_u32(algo, "rx-alloc-percent", &alloc->rx_percent) ||
+		    alloc->rx_percent > 100)
+			return -EINVAL;
+		return 0;
+	}
+	if (strcmp(name, "alg3") ||
+	    of_property_count_u32_elems(algo, "num-core") != ARRAY_SIZE(cores) ||
+	    of_property_read_u32_array(algo, "num-core", cores, ARRAY_SIZE(cores)))
+		return -EINVAL;
+	alloc->mode = KALAMA_ICE_INSTANT;
+	for (i = 0; i < ARRAY_SIZE(cores); i++) {
+		if (cores[i] > U8_MAX)
+			return -ERANGE;
+		alloc->instant_cores |= cores[i] << (8 * i);
+	}
+	return 0;
+}
+
 /**
  * ufs_qcom_config_ice_allocator() - ICE core allocator configuration
  *
@@ -150,19 +263,57 @@ static void ufs_qcom_config_ice_allocator(struct ufs_qcom_host *host)
 			!(host->hba->caps & UFSHCD_CAP_CRYPTO))
 		return;
 
+	if (host->ice_alloc) {
+		struct kalama_ice_allocator *alloc = host->ice_alloc;
+		u32 count, rx;
+
+		ufshcd_writel(hba, alloc->mode, REG_UFS_MEM_ICE_CONFIG);
+		switch (alloc->mode) {
+		case KALAMA_ICE_STATIC:
+			count = ufshcd_readl(hba, REG_UFS_MEM_ICE_AES_CORES);
+			rx = DIV_ROUND_CLOSEST(count * alloc->rx_percent, 100);
+			ufshcd_writel(hba, rx | (count - rx) << 8, REG_UFS_MEM_ICE_STATIC_CORES);
+			break;
+		case KALAMA_ICE_FLOOR:
+			for (int i = 0; i < ARRAY_SIZE(alloc->floor); i++) {
+				u32 offset = REG_UFS_MEM_ICE_FLOOR_BASE + 8 * i;
+
+				ufshcd_writel(hba, alloc->floor[i][0], offset);
+				ufshcd_writel(hba, alloc->floor[i][1], offset + 4);
+			}
+			break;
+		case KALAMA_ICE_INSTANT:
+			ufshcd_writel(hba, alloc->instant_cores, REG_UFS_MEM_ICE_NUM_CORE);
+			break;
+		}
+		return;
+	}
+
 	config = get_unaligned_le32(val);
 
 	ufshcd_writel(hba, ICE_ALLOCATOR_TYPE, REG_UFS_MEM_ICE_CONFIG);
 	ufshcd_writel(hba, config, REG_UFS_MEM_ICE_NUM_CORE);
 }
 
-static inline void ufs_qcom_ice_enable(struct ufs_qcom_host *host)
+static inline int ufs_qcom_ice_enable(struct ufs_qcom_host *host)
 {
 	if (host->hba->caps & UFSHCD_CAP_CRYPTO)
-		qcom_ice_enable(host->ice);
+		return qcom_ice_enable(host->ice);
+	return 0;
 }
 
 static const struct blk_crypto_ll_ops ufs_qcom_crypto_ops; /* forward decl */
+
+static int ufs_qcom_vdd_hba_event(struct notifier_block *nb,
+				  unsigned long event, void *data)
+{
+	struct ufs_qcom_host *host = container_of(nb, struct ufs_qcom_host, vdd_hba_nb);
+
+	if (event & REGULATOR_EVENT_DISABLE && ufs_qcom_is_link_hibern8(host->hba))
+		WRITE_ONCE(host->ice_sync_reset_pending, true);
+
+	return NOTIFY_OK;
+}
 
 static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
 {
@@ -185,6 +336,19 @@ static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
 		return PTR_ERR_OR_ZERO(ice);
 
 	host->ice = ice;
+	err = ufs_qcom_parse_ice_allocator(host);
+	if (err)
+		return dev_err_probe(dev, err, "invalid shared ICE allocator configuration\n");
+
+	if (host->ice_alloc && host->ice_alloc->mode != KALAMA_ICE_STATIC &&
+	    of_machine_is_compatible("qcom,kalama") &&
+	    hba->vreg_info.vdd_hba && hba->vreg_info.vdd_hba->reg) {
+		host->vdd_hba_nb.notifier_call = ufs_qcom_vdd_hba_event;
+		err = devm_regulator_register_notifier(hba->vreg_info.vdd_hba->reg,
+						       &host->vdd_hba_nb);
+		if (err)
+			return dev_err_probe(dev, err, "cannot monitor ICE power collapse\n");
+	}
 
 	/* Initialize the blk_crypto_profile */
 
@@ -211,9 +375,13 @@ static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
 						       REG_UFS_CRYPTOCAP +
 						       i * sizeof(__le32)));
 		if (cap.algorithm_id == UFS_CRYPTO_ALG_AES_XTS &&
-		    cap.key_size == UFS_CRYPTO_KEY_SIZE_256)
+		    cap.key_size == UFS_CRYPTO_KEY_SIZE_256) {
+			for (int bit = 0; bit < ARRAY_SIZE(host->ice_cap_idx); bit++)
+				if (cap.sdus_mask & BIT(bit))
+					host->ice_cap_idx[bit] = i;
 			profile->modes_supported[BLK_ENCRYPTION_MODE_AES_256_XTS] |=
 				cap.sdus_mask * 512;
+		}
 	}
 
 	hba->caps |= UFSHCD_CAP_CRYPTO;
@@ -243,10 +411,17 @@ static int ufs_qcom_ice_keyslot_program(struct blk_crypto_profile *profile,
 {
 	struct ufs_hba *hba = ufs_hba_from_crypto_profile(profile);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	unsigned int data_unit = key->crypto_cfg.data_unit_size / 512;
 	int err;
 
-	ufshcd_hold(hba);
-	err = qcom_ice_program_key(host->ice, slot, key);
+	if (!is_power_of_2(data_unit) || data_unit > BIT(7))
+		return -EOPNOTSUPP;
+
+	err = ufshcd_hold_checked(hba);
+	if (err)
+		return err;
+	err = qcom_ice_program_ufs_key(host->ice, slot, key,
+				       host->ice_cap_idx[ilog2(data_unit)]);
 	ufshcd_release(hba);
 	return err;
 }
@@ -259,7 +434,9 @@ static int ufs_qcom_ice_keyslot_evict(struct blk_crypto_profile *profile,
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err;
 
-	ufshcd_hold(hba);
+	err = ufshcd_hold_checked(hba);
+	if (err)
+		return err;
 	err = qcom_ice_evict_key(host->ice, slot);
 	ufshcd_release(hba);
 	return err;
@@ -271,9 +448,21 @@ static int ufs_qcom_ice_derive_sw_secret(struct blk_crypto_profile *profile,
 {
 	struct ufs_hba *hba = ufs_hba_from_crypto_profile(profile);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	bool kalama = of_machine_is_compatible("qcom,kalama");
+	int err;
 
-	return qcom_ice_derive_sw_secret(host->ice, eph_key, eph_key_size,
-					 sw_secret);
+	/* Keep the Kalama host clocks running while secure firmware uses ICE. */
+	if (kalama) {
+		err = ufshcd_hold_checked(hba);
+		if (err)
+			return err;
+	}
+	err = qcom_ice_derive_sw_secret(host->ice, eph_key, eph_key_size,
+				       sw_secret);
+	if (kalama)
+		ufshcd_release(hba);
+
+	return err;
 }
 
 static int ufs_qcom_ice_import_key(struct blk_crypto_profile *profile,
@@ -316,8 +505,9 @@ static const struct blk_crypto_ll_ops ufs_qcom_crypto_ops = {
 
 #else
 
-static inline void ufs_qcom_ice_enable(struct ufs_qcom_host *host)
+static inline int ufs_qcom_ice_enable(struct ufs_qcom_host *host)
 {
+	return 0;
 }
 
 static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
@@ -341,6 +531,12 @@ static void ufs_qcom_config_ice_allocator(struct ufs_qcom_host *host)
 
 #endif
 
+static bool ufs_qcom_is_kalama_phy(struct phy *phy)
+{
+	return IS_REACHABLE(CONFIG_PHY_QCOM_KALAMA_UFS) && phy &&
+	       of_device_is_compatible(phy->dev.parent->of_node, "qcom,ufs-phy-qmp-v4-kalama");
+}
+
 static void ufs_qcom_disable_lane_clks(struct ufs_qcom_host *host)
 {
 	if (!host->is_lane_clks_enabled)
@@ -355,12 +551,44 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
 {
 	int err;
 
+	if (host->is_lane_clks_enabled)
+		return 0;
+
 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
 	if (err)
 		return err;
 
 	host->is_lane_clks_enabled = true;
 
+	return 0;
+}
+
+static int ufs_qcom_init_kalama_lane_clks(struct ufs_qcom_host *host)
+{
+	static const char * const names[] = {
+		"rx_lane0_sync_clk", "tx_lane0_sync_clk", "rx_lane1_sync_clk", "tx_lane1_sync_clk"
+	};
+	struct device *dev = host->hba->dev;
+	int count = host->hba->lanes_per_direction > 1 ? ARRAY_SIZE(names) : 2;
+
+	host->clks = devm_kcalloc(dev, count, sizeof(*host->clks), GFP_KERNEL);
+	if (!host->clks)
+		return -ENOMEM;
+
+	for (int i = 0; i < count; i++) {
+		struct clk_bulk_data *clki = &host->clks[i];
+
+		clki->id = names[i];
+		/* Two-lane controllers can share a transmit symbol clock. */
+		if (i == 3)
+			clki->clk = devm_clk_get_optional(dev, clki->id);
+		else
+			clki->clk = devm_clk_get(dev, clki->id);
+		if (IS_ERR(clki->clk))
+			return dev_err_probe(dev, PTR_ERR(clki->clk),
+					     "Failed to get %s\n", clki->id);
+	}
+	host->num_clks = count;
 	return 0;
 }
 
@@ -371,6 +599,9 @@ static int ufs_qcom_init_lane_clks(struct ufs_qcom_host *host)
 
 	if (has_acpi_companion(dev))
 		return 0;
+
+	if (of_machine_is_compatible("qcom,kalama"))
+		return ufs_qcom_init_kalama_lane_clks(host);
 
 	err = devm_clk_bulk_get_all(dev, &host->clks);
 	if (err <= 0)
@@ -413,9 +644,9 @@ static int ufs_qcom_check_hibern8(struct ufs_hba *hba)
 		dev_err(hba->dev, "%s: unable to get TX_FSM_STATE, err %d\n",
 				__func__, err);
 	} else if (tx_fsm_val != TX_FSM_HIBERN8) {
-		err = tx_fsm_val;
-		dev_err(hba->dev, "%s: invalid TX_FSM_STATE = %d\n",
-				__func__, err);
+		dev_err(hba->dev, "%s: invalid TX_FSM_STATE = %u\n",
+				__func__, tx_fsm_val);
+		err = -ETIMEDOUT;
 	}
 
 	return err;
@@ -465,7 +696,13 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
 		return ret;
 	}
 
+	WRITE_ONCE(host->ice_sync_reset_pending, false);
 	usleep_range(1000, 1100);
+
+	/* The GCC reset may have changed the device REF_CLK output gate. */
+	if (ufs_qcom_is_kalama_phy(host->generic_phy))
+		host->is_dev_ref_clk_enabled =
+			!!(ufshcd_readl(hba, REG_UFS_CFG1) & host->dev_ref_clk_en_mask);
 
 	if (reenable_intr)
 		ufshcd_enable_irq(hba);
@@ -489,6 +726,7 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	struct ufs_host_params *host_params = &host->host_params;
 	struct phy *phy = host->generic_phy;
+	bool kalama = ufs_qcom_is_kalama_phy(phy);
 	enum phy_mode mode;
 	int ret;
 
@@ -507,16 +745,19 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	if (ret)
 		return ret;
 
-	if (phy->power_count)
-		phy_power_off(phy);
+	if (phy->power_count) {
+		ret = phy_power_off(phy);
+		if (ret)
+			return ret;
+	}
 
-
-	/* phy initialization - calibrate the phy */
-	ret = phy_init(phy);
-	if (ret) {
-		dev_err(hba->dev, "%s: phy init failed, ret = %d\n",
-			__func__, ret);
-		return ret;
+	if (!kalama) {
+		ret = phy_init(phy);
+		if (ret) {
+			dev_err(hba->dev, "%s: phy init failed, ret = %d\n",
+				__func__, ret);
+			return ret;
+		}
 	}
 
 	ret = phy_set_mode_ext(phy, mode, host->phy_gear);
@@ -534,15 +775,26 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	ret = phy_calibrate(phy);
 	if (ret) {
 		dev_err(hba->dev, "Failed to calibrate PHY: %d\n", ret);
-		goto out_disable_phy;
+		goto out_power_off;
+	}
+
+	if (kalama && host->h8_mux_error) {
+		ret = ufs_qcom_phy_set_src_clk_h8_exit(phy);
+		if (ret)
+			goto out_power_off;
+		host->h8_mux_error = 0;
 	}
 
 	ufs_qcom_select_unipro_mode(host);
 
 	return 0;
 
+out_power_off:
+	if (kalama)
+		phy_power_off(phy);
 out_disable_phy:
-	phy_exit(phy);
+	if (!kalama)
+		phy_exit(phy);
 
 	return ret;
 }
@@ -555,13 +807,18 @@ out_disable_phy:
  * this function enables them (after every UFS link startup) to save some power
  * leakage.
  */
-static void ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
+static int ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
 {
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err;
 
 	/* Enable UTP internal clock gating */
 	ufshcd_rmwl(hba, REG_UFS_CFG2_CGC_EN_ALL, REG_UFS_CFG2_CGC_EN_ALL,
 		    REG_UFS_CFG2);
+
+	if (ufs_qcom_is_kalama_phy(host->generic_phy) && host->hw_ver.major == 5)
+		ufshcd_rmwl(hba, KALAMA_UNUSED_UNIPRO_CGC_EN,
+			    KALAMA_UNUSED_UNIPRO_CGC_EN, UFS_AH8_CFG);
 
 	/* Ensure that HW clock gating is enabled before next operations */
 	ufshcd_readl(hba, REG_UFS_CFG2);
@@ -582,7 +839,8 @@ static void ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
 			     DME_VS_CORE_CLK_CTRL);
 out:
 	if (err)
-		dev_err(hba->dev, "hw clk gating enabled failed\n");
+		dev_err(hba->dev, "failed to configure host clock gating: %d\n", err);
+	return err;
 }
 
 static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
@@ -603,12 +861,22 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 		 * is initialized.
 		 */
 		err = ufs_qcom_enable_lane_clks(host);
+		/* ufshcd_hba_start() restores cached keyslots after PRE_CHANGE. */
+		if (!err && of_machine_is_compatible("qcom,kalama"))
+			err = ufs_qcom_ice_enable(host);
 		break;
 	case POST_CHANGE:
 		/* check if UFS PHY moved from DISABLED to HIBERN8 */
 		err = ufs_qcom_check_hibern8(hba);
-		ufs_qcom_enable_hw_clk_gating(hba);
-		ufs_qcom_ice_enable(host);
+		if (err)
+			return err;
+		if (!ufs_qcom_is_kalama_phy(host->generic_phy))
+			ufs_qcom_enable_hw_clk_gating(hba);
+		if (!of_machine_is_compatible("qcom,kalama")) {
+			err = ufs_qcom_ice_enable(host);
+			if (err)
+				return err;
+		}
 		ufs_qcom_config_ice_allocator(host);
 		break;
 	default:
@@ -683,13 +951,38 @@ cfg_timers:
 	return 0;
 }
 
+static int ufs_qcom_set_available_lanes(struct ufs_hba *hba, u32 attribute)
+{
+	u32 lanes;
+	int ret;
+
+	/* Fixed PA attributes already matching the board need no override. */
+	ret = ufshcd_dme_get(hba, UIC_ARG_MIB(attribute), &lanes);
+	if (!ret && lanes == hba->lanes_per_direction)
+		return 0;
+
+	return ufshcd_dme_set(hba, UIC_ARG_MIB(attribute), hba->lanes_per_direction);
+}
+
 static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 					enum ufs_notify_change_status status)
 {
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	struct phy *phy = host->generic_phy;
+	bool kalama_phy = ufs_qcom_is_kalama_phy(phy);
 	int err = 0;
 
 	switch (status) {
 	case PRE_CHANGE:
+		if (kalama_phy) {
+			err = ufs_qcom_set_available_lanes(hba, PA_AVAILTXDATALANES);
+			if (err)
+				return err;
+			err = ufs_qcom_set_available_lanes(hba, PA_AVAILRXDATALANES);
+			if (err)
+				return err;
+			ufs_qcom_phy_ctrl_rx_linecfg(phy, true);
+		}
 		if (ufs_qcom_cfg_timers(hba, false, ULONG_MAX)) {
 			dev_err(hba->dev, "%s: ufs_qcom_cfg_timers() failed\n",
 				__func__);
@@ -697,8 +990,22 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 		}
 
 		err = ufs_qcom_set_core_clk_ctrl(hba, true, ULONG_MAX);
-		if (err)
+		if (err) {
 			dev_err(hba->dev, "cfg core clk ctrl failed\n");
+			return err;
+		}
+		if (kalama_phy) {
+			/* Program the DME clock gate after its core timer on each link startup. */
+			err = ufs_qcom_enable_hw_clk_gating(hba);
+			if (err)
+				return err;
+		}
+		if (of_machine_is_compatible("qcom,kalama")) {
+			/* Non-SCSI management UPIUs do not carry a crypto context. */
+			ufshcd_rmwl(hba, UFS_UTP_SCSI_CHECK_DIS, UFS_UTP_SCSI_CHECK_DIS,
+				    REG_UFS_CFG1);
+			ufshcd_readl(hba, REG_UFS_CFG1);
+		}
 		/*
 		 * Some UFS devices (and may be host) have issues if LCC is
 		 * enabled. So we are setting PA_Local_TX_LCC_Enable to 0
@@ -706,8 +1013,19 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 		 * and device TX LCC are disabled once link startup is
 		 * completed.
 		 */
-		err = ufshcd_disable_host_tx_lcc(hba);
-
+		if (!kalama_phy || hba->ufs_version > ufshci_version(1, 1))
+			err = ufshcd_disable_host_tx_lcc(hba);
+		break;
+	case POST_CHANGE:
+		if (kalama_phy) {
+			if (hba->ufs_version <= ufshci_version(1, 1))
+				ufs_qcom_phy_ctrl_rx_linecfg(phy, false);
+			if (ufshcd_is_auto_hibern8_supported(hba)) {
+				ufshcd_rmwl(hba, KALAMA_UFS_AH8_CLK_REQ_MASK,
+					    KALAMA_UFS_AH8_CLK_REQ_MASK, UFS_AH8_CFG);
+				ufshcd_readl(hba, UFS_AH8_CFG);
+			}
+		}
 		break;
 	default:
 		break;
@@ -727,17 +1045,160 @@ static void ufs_qcom_device_reset_ctrl(struct ufs_hba *hba, bool asserted)
 	gpiod_set_value_cansleep(host->device_reset, asserted);
 }
 
+struct ufs_qcom_rail {
+	struct regulator *reg;
+	bool enabled;
+};
+
+struct ufs_qcom_kalama_rails {
+	struct ufs_qcom_rail ref_clk;
+	struct ufs_qcom_rail vccq_parent;
+	struct ufs_qcom_rail vccq_shutdown;
+	u32 vccq_lpm_uV;
+};
+
+static int ufs_qcom_get_rail(struct device *dev, const char *name, u32 default_uV,
+			     struct ufs_qcom_rail *rail)
+{
+	struct device_node *np = dev->of_node;
+	u32 min_uV = default_uV, max_uV = default_uV, load;
+	char prop[64];
+	int err;
+
+	snprintf(prop, sizeof(prop), "%s-supply", name);
+	if (!of_property_present(np, prop))
+		return 0;
+	rail->reg = devm_regulator_get_optional(dev, name);
+	if (IS_ERR(rail->reg))
+		return dev_err_probe(dev, PTR_ERR(rail->reg), "Failed to get %s\n", name);
+
+	snprintf(prop, sizeof(prop), "%s-max-microamp", name);
+	err = of_property_read_u32(np, prop, &load);
+	if (err)
+		return err;
+	err = regulator_set_load(rail->reg, load);
+	if (err)
+		return err;
+
+	snprintf(prop, sizeof(prop), "%s-min-uV", name);
+	of_property_read_u32(np, prop, &min_uV);
+	snprintf(prop, sizeof(prop), "%s-max-uV", name);
+	of_property_read_u32(np, prop, &max_uV);
+	if (min_uV || max_uV)
+		return regulator_set_voltage(rail->reg, min_uV, max_uV);
+	return 0;
+}
+
+static int ufs_qcom_vote_rail(struct ufs_qcom_rail *rail, bool enable)
+{
+	int err;
+
+	if (!rail->reg || rail->enabled == enable)
+		return 0;
+	err = enable ? regulator_enable(rail->reg) : regulator_disable(rail->reg);
+	if (!err)
+		rail->enabled = enable;
+	return err;
+}
+
+static void ufs_qcom_release_rails(void *data)
+{
+	struct ufs_qcom_kalama_rails *rails = data;
+
+	ufs_qcom_vote_rail(&rails->vccq_shutdown, false);
+	ufs_qcom_vote_rail(&rails->vccq_parent, false);
+	ufs_qcom_vote_rail(&rails->ref_clk, false);
+}
+
+static int ufs_qcom_init_kalama_rails(struct ufs_qcom_host *host)
+{
+	struct device *dev = host->hba->dev;
+	struct ufs_qcom_kalama_rails *rails;
+	int err;
+
+	if (!of_machine_is_compatible("qcom,kalama"))
+		return 0;
+	rails = devm_kzalloc(dev, sizeof(*rails), GFP_KERNEL);
+	if (!rails)
+		return -ENOMEM;
+	err = ufs_qcom_get_rail(dev, "qcom,vddp-ref-clk", 1200000, &rails->ref_clk);
+	if (err)
+		return err;
+	err = ufs_qcom_get_rail(dev, "qcom,vccq-parent", 0, &rails->vccq_parent);
+	if (err)
+		return err;
+	err = ufs_qcom_get_rail(dev, "qcom,vccq-shutdown", 0, &rails->vccq_shutdown);
+	if (err)
+		return err;
+	of_property_read_u32(dev->of_node, "qcom,vccq-lpm-uV", &rails->vccq_lpm_uV);
+	if (rails->vccq_lpm_uV && !host->hba->vreg_info.vccq)
+		return dev_err_probe(dev, -EINVAL, "Missing VCCQ for low-power setting\n");
+
+	err = devm_add_action_or_reset(dev, ufs_qcom_release_rails, rails);
+	if (err)
+		return err;
+	host->rails = rails;
+	err = ufs_qcom_vote_rail(&rails->ref_clk, true);
+	if (err)
+		return err;
+	return ufs_qcom_vote_rail(&rails->vccq_parent, true);
+}
+
+static int ufs_qcom_set_kalama_rail_state(struct ufs_qcom_host *host, bool active)
+{
+	struct ufs_hba *hba = host->hba;
+	struct ufs_qcom_kalama_rails *rails = host->rails;
+	bool ref_enabled, parent_enabled;
+	int voltage, err;
+
+	if (!rails)
+		return 0;
+
+	ref_enabled = rails->ref_clk.enabled;
+	parent_enabled = rails->vccq_parent.enabled;
+	err = ufs_qcom_vote_rail(&rails->ref_clk, active || !ufshcd_is_link_off(hba));
+	if (err)
+		return err;
+	err = ufs_qcom_vote_rail(&rails->vccq_parent, active || ufshcd_is_link_active(hba) ||
+						     hba->auto_bkops_enabled);
+	if (err)
+		goto restore_ref;
+
+	if (rails->vccq_lpm_uV && (active || (ufshcd_is_link_hibern8(hba) &&
+					      !ufshcd_is_ufs_dev_active(hba)))) {
+		voltage = active ? 1200000 : rails->vccq_lpm_uV;
+		err = regulator_set_voltage(hba->vreg_info.vccq->reg, voltage, voltage);
+		if (err)
+			goto restore_parent;
+	}
+	return 0;
+
+restore_parent:
+	ufs_qcom_vote_rail(&rails->vccq_parent, parent_enabled);
+restore_ref:
+	ufs_qcom_vote_rail(&rails->ref_clk, ref_enabled);
+	return err;
+}
+
 static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	enum ufs_notify_change_status status)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	int err;
 
-	if (status == PRE_CHANGE)
+	if (status == PRE_CHANGE) {
+		if (pm_op == UFS_SHUTDOWN_PM && host->rails)
+			return ufs_qcom_vote_rail(&host->rails->vccq_shutdown, true);
 		return 0;
+	}
+	err = ufs_qcom_set_kalama_rail_state(host, false);
+	if (err)
+		return err;
 
-	if (!ufs_qcom_is_link_active(hba))
+	/* Kalama needs its lane votes until the clock-off callback selects XO. */
+	if (ufs_qcom_is_link_off(hba) ||
+	    (!ufs_qcom_is_link_active(hba) && !ufs_qcom_is_kalama_phy(host->generic_phy)))
 		ufs_qcom_disable_lane_clks(host);
-
 
 	/* reset the connected UFS device during power down */
 	if (ufs_qcom_is_link_off(hba) && host->device_reset) {
@@ -759,32 +1220,45 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	return ufs_qcom_ice_suspend(host);
 }
 
+static void ufs_qcom_pulse_ice_sync_reset(struct ufs_hba *hba)
+{
+	u32 mask = UFS_ICE_SYNC_RST_SEL | UFS_ICE_SYNC_RST_SW;
+	u32 value;
+
+	ufshcd_writel(hba, mask, UFS_MEM_ICE_CFG);
+	value = ufshcd_readl(hba, UFS_MEM_ICE_CFG);
+	usleep_range(50, 100);
+	ufshcd_writel(hba, value & ~mask, UFS_MEM_ICE_CFG);
+	ufshcd_readl(hba, UFS_MEM_ICE_CFG);
+}
+
+static void ufs_qcom_hibern8_notify(struct ufs_hba *hba, enum uic_cmd_dme cmd,
+				   enum ufs_notify_change_status status)
+{
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+
+	/* Clock gating can collapse the host without calling variant resume. */
+	if (cmd == UIC_CMD_DME_HIBER_EXIT && status == POST_CHANGE &&
+	    xchg(&host->ice_sync_reset_pending, false))
+		ufs_qcom_pulse_ice_sync_reset(hba);
+}
+
 static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err;
-	u32 reg_val;
+
+	err = ufs_qcom_set_kalama_rail_state(host, true);
+	if (err)
+		return err;
 
 	err = ufs_qcom_enable_lane_clks(host);
 	if (err)
 		return err;
 
-	if ((!ufs_qcom_is_link_active(hba)) &&
-	    host->hw_ver.major == 5 &&
-	    host->hw_ver.minor == 0 &&
-	    host->hw_ver.step == 0) {
-		ufshcd_writel(hba, UFS_ICE_SYNC_RST_SEL | UFS_ICE_SYNC_RST_SW, UFS_MEM_ICE_CFG);
-		reg_val = ufshcd_readl(hba, UFS_MEM_ICE_CFG);
-		reg_val &= ~(UFS_ICE_SYNC_RST_SEL | UFS_ICE_SYNC_RST_SW);
-		/*
-		 * HW documentation doesn't recommend any delay between the
-		 * reset set and clear. But we are enforcing an arbitrary delay
-		 * to give flops enough time to settle in.
-		 */
-		usleep_range(50, 100);
-		ufshcd_writel(hba, reg_val, UFS_MEM_ICE_CFG);
-		ufshcd_readl(hba, UFS_MEM_ICE_CFG);
-	}
+	if (!ufs_qcom_is_link_active(hba) && !READ_ONCE(host->ice_sync_reset_pending) &&
+	    host->hw_ver.major == 5 && host->hw_ver.minor == 0 && host->hw_ver.step == 0)
+		ufs_qcom_pulse_ice_sync_reset(hba);
 
 	return ufs_qcom_ice_resume(host);
 }
@@ -833,71 +1307,96 @@ static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 		 */
 		readl(host->dev_ref_clk_ctrl_mmio);
 
-		/*
-		 * If we call hibern8 exit after this, we need to make sure that
-		 * device ref_clk is stable for at least 1us before the hibern8
-		 * exit command.
-		 */
-		if (enable)
-			udelay(1);
+		/* Let REF_CLK settle at the device before a Hibern8 exit. */
+		if (enable) {
+			if (ufs_qcom_is_kalama_phy(host->generic_phy))
+				usleep_range(50, 60);
+			else
+				udelay(1);
+		}
 
 		host->is_dev_ref_clk_enabled = enable;
 	}
 }
 
-static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, u32 mem_bw, u32 cfg_bw)
+static int ufs_qcom_read_icc_table(struct ufs_qcom_host *host)
 {
-	struct device *dev = host->hba->dev;
-	int ret;
+	struct device_node *np = host->hba->dev->of_node;
+	const __be32 *vectors;
+	u32 count, paths;
+	int len;
 
-	ret = icc_set_bw(host->icc_ddr, 0, mem_bw);
-	if (ret < 0) {
-		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
-		return ret;
-	}
+	if (!of_machine_is_compatible("qcom,kalama") ||
+	    !of_property_present(np, "qcom,ufs-bus-bw,vectors-KBps"))
+		return 0;
+	if (of_property_read_u32(np, "qcom,ufs-bus-bw,num-paths", &paths) || paths != 2 ||
+	    of_property_read_u32(np, "qcom,ufs-bus-bw,num-cases", &count) || !count ||
+	    count != of_property_count_strings(np, "qcom,bus-vector-names"))
+		return -EINVAL;
 
-	ret = icc_set_bw(host->icc_cpu, 0, cfg_bw);
-	if (ret < 0) {
-		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
-		return ret;
-	}
-
+	vectors = of_get_property(np, "qcom,ufs-bus-bw,vectors-KBps", &len);
+	if (!vectors || len % (4 * sizeof(*vectors)) || len / (4 * sizeof(*vectors)) != count)
+		return -EINVAL;
+	host->icc_vectors = vectors;
 	return 0;
 }
 
-static struct __ufs_qcom_bw_table ufs_qcom_get_bw_table(struct ufs_qcom_host *host)
+static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, int mode, int gear, int lane)
+{
+	static const char * const names[] = { "MIN", "PWM", "HS_RA", "HS_RB", "MAX" };
+	const struct __ufs_qcom_bw_table *bw = &ufs_qcom_bw_table[mode][gear][lane];
+	struct device *dev = host->hba->dev;
+	u32 mem_avg = 0, mem_peak = bw->mem_bw, cpu_avg = 0, cpu_peak = bw->cfg_bw;
+	int ret;
+
+	if (host->icc_vectors) {
+		const __be32 *row;
+		const char *name = names[mode];
+		char speed[24];
+
+		if (mode != MODE_MIN && mode != MODE_MAX) {
+			snprintf(speed, sizeof(speed), "%s_G%d_L%d", name, gear, lane);
+			name = speed;
+		}
+		ret = of_property_match_string(dev->of_node, "qcom,bus-vector-names", name);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "Missing UFS bus vote %s\n", name);
+		row = host->icc_vectors + 4 * ret;
+		mem_avg = be32_to_cpup(row);
+		mem_peak = be32_to_cpup(row + 1);
+		cpu_avg = be32_to_cpup(row + 2);
+		cpu_peak = be32_to_cpup(row + 3);
+	}
+
+	ret = icc_set_bw(host->icc_ddr, mem_avg, mem_peak);
+	if (!ret)
+		ret = icc_set_bw(host->icc_cpu, cpu_avg, cpu_peak);
+	if (ret)
+		dev_err(dev, "failed to set UFS bandwidth request: %d\n", ret);
+	return ret;
+}
+
+static int ufs_qcom_icc_update_bw(struct ufs_qcom_host *host)
 {
 	struct ufs_pa_layer_attr *p = &host->dev_req_params;
 	int gear = max_t(u32, p->gear_rx, p->gear_tx);
 	int lane = max_t(u32, p->lane_rx, p->lane_tx);
+	int mode = MODE_PWM;
 
 	if (WARN_ONCE(gear > QCOM_UFS_MAX_GEAR,
 		      "ICC scaling for UFS Gear (%d) not supported. Using Gear (%d) bandwidth\n",
 		      gear, QCOM_UFS_MAX_GEAR))
 		gear = QCOM_UFS_MAX_GEAR;
-
 	if (WARN_ONCE(lane > QCOM_UFS_MAX_LANE,
 		      "ICC scaling for UFS Lane (%d) not supported. Using Lane (%d) bandwidth\n",
 		      lane, QCOM_UFS_MAX_LANE))
 		lane = QCOM_UFS_MAX_LANE;
 
-	if (ufshcd_is_hs_mode(p)) {
-		if (p->hs_rate == PA_HS_MODE_B)
-			return ufs_qcom_bw_table[MODE_HS_RB][gear][lane];
-		else
-			return ufs_qcom_bw_table[MODE_HS_RA][gear][lane];
-	} else {
-		return ufs_qcom_bw_table[MODE_PWM][gear][lane];
-	}
-}
-
-static int ufs_qcom_icc_update_bw(struct ufs_qcom_host *host)
-{
-	struct __ufs_qcom_bw_table bw_table;
-
-	bw_table = ufs_qcom_get_bw_table(host);
-
-	return ufs_qcom_icc_set_bw(host, bw_table.mem_bw, bw_table.cfg_bw);
+	if (!p->pwr_rx && !p->pwr_tx)
+		return ufs_qcom_icc_set_bw(host, MODE_MIN, 0, 0);
+	if (ufshcd_is_hs_mode(p))
+		mode = p->hs_rate == PA_HS_MODE_B ? MODE_HS_RB : MODE_HS_RA;
+	return ufs_qcom_icc_set_bw(host, mode, gear, lane);
 }
 
 static void ufs_qcom_set_tx_hs_equalizer(struct ufs_hba *hba, u32 gear, u32 tx_lanes)
@@ -980,7 +1479,7 @@ static int ufs_qcom_pwr_change_notify(struct ufs_hba *hba,
 		memcpy(&host->dev_req_params,
 				dev_req_params, sizeof(*dev_req_params));
 
-		ufs_qcom_icc_update_bw(host);
+		ret = ufs_qcom_icc_update_bw(host);
 
 		/* disable the device ref clock if entered PWM mode */
 		if (ufshcd_is_hs_mode(&hba->pwr_info) &&
@@ -1247,7 +1746,7 @@ static u32 ufs_qcom_get_ufs_hci_version(struct ufs_hba *hba)
  */
 static void ufs_qcom_advertise_quirks(struct ufs_hba *hba)
 {
-	const struct ufs_qcom_drvdata *drvdata = of_device_get_match_data(hba->dev);
+	const struct ufs_qcom_drvdata *drvdata = ufs_qcom_get_drvdata(hba->dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
 	if (host->hw_ver.major == 0x2)
@@ -1255,6 +1754,9 @@ static void ufs_qcom_advertise_quirks(struct ufs_hba *hba)
 
 	if (host->hw_ver.major > 0x3)
 		hba->quirks |= UFSHCD_QUIRK_REINIT_AFTER_MAX_GEAR_SWITCH;
+
+	if (ufs_qcom_is_kalama_phy(host->generic_phy))
+		hba->quirks |= UFSHCD_QUIRK_REINIT_ON_CLK_SCALE_FAILURE;
 
 	if (host->hw_ver.major == 0x7 && host->hw_ver.minor == 0x1)
 		hba->quirks |= UFSHCD_QUIRK_EXTENDED_TX_EQTR_ADAPT_LENGTH_L0L1L2L3;
@@ -1353,6 +1855,57 @@ static void ufs_qcom_set_caps(struct ufs_hba *hba)
 	ufs_qcom_set_host_caps(hba);
 }
 
+/* Update the same vote that the UFS core walks between the variant callbacks. */
+static int ufs_qcom_set_core_clk(struct ufs_clk_info *clki, bool on)
+{
+	int ret;
+
+	if (clki->enabled == on)
+		return 0;
+
+	if (on) {
+		ret = clk_prepare_enable(clki->clk);
+		if (ret)
+			return ret;
+	} else {
+		clk_disable_unprepare(clki->clk);
+	}
+
+	clki->enabled = on;
+	return 0;
+}
+
+static int ufs_qcom_kalama_clks_on(struct ufs_qcom_host *host)
+{
+	bool hibern8 = ufs_qcom_is_link_hibern8(host->hba);
+	bool lanes_on = host->is_lane_clks_enabled;
+	bool ref_on = host->ref_clki->enabled;
+	int ret;
+
+	if (hibern8) {
+		ret = ufs_qcom_enable_lane_clks(host);
+		if (ret)
+			return ret;
+		/* Let the core restore the bus clocks before reporting a mux error. */
+		host->h8_mux_error = ufs_qcom_phy_set_src_clk_h8_exit(host->generic_phy);
+	}
+	ret = ufs_qcom_set_core_clk(host->ref_clki, true);
+	if (ret)
+		goto restore_mux;
+	ret = ufs_qcom_set_core_clk(host->unipro_clki, true);
+	if (!ret)
+		return 0;
+
+	if (!ref_on)
+		ufs_qcom_set_core_clk(host->ref_clki, false);
+restore_mux:
+	if (hibern8 && !host->h8_mux_error)
+		ufs_qcom_phy_set_src_clk_h8_enter(host->generic_phy);
+	if (!lanes_on)
+		ufs_qcom_disable_lane_clks(host);
+	return ret;
+}
+
 /**
  * ufs_qcom_setup_clocks - enables/disable clocks
  * @hba: host controller instance
@@ -1372,6 +1925,7 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	struct phy *phy;
+	bool kalama;
 	int err;
 
 	/*
@@ -1383,11 +1937,17 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 		return 0;
 
 	phy = host->generic_phy;
+	kalama = ufs_qcom_is_kalama_phy(phy);
 
 	switch (status) {
 	case PRE_CHANGE:
 		if (on) {
-			ufs_qcom_icc_update_bw(host);
+			err = ufs_qcom_icc_update_bw(host);
+			if (err)
+				return err;
+			if (kalama)
+				return ufs_qcom_kalama_clks_on(host);
+
 			if (ufs_qcom_is_link_hibern8(hba)) {
 				err = ufs_qcom_enable_lane_clks(host);
 				if (err) {
@@ -1396,6 +1956,22 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				}
 			}
 		} else {
+			if (kalama) {
+				if (ufs_qcom_is_link_active(hba))
+					return 0;
+
+				ufs_qcom_set_core_clk(host->unipro_clki, false);
+				if (phy->power_count) {
+					err = phy_power_off(phy);
+					if (err) {
+						ufs_qcom_set_core_clk(host->unipro_clki, true);
+						return err;
+					}
+				}
+				ufs_qcom_dev_ref_clk_ctrl(host, false);
+				return ufs_qcom_set_core_clk(host->ref_clki, false);
+			}
+
 			if (!ufs_qcom_is_link_active(hba)) {
 				/* disable device ref_clk */
 				ufs_qcom_dev_ref_clk_ctrl(host, false);
@@ -1410,21 +1986,30 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 		break;
 	case POST_CHANGE:
 		if (on) {
-			err = phy_power_on(phy);
-			if (err) {
-				dev_err(hba->dev, "phy power on failed, ret = %d\n", err);
-				return err;
+			if (!kalama || !phy->power_count) {
+				err = phy_power_on(phy);
+				if (err) {
+					dev_err(hba->dev, "phy power on failed, ret = %d\n", err);
+					return err;
+				}
 			}
 
 			/* enable the device ref clock for HS mode*/
 			if (ufshcd_is_hs_mode(&hba->pwr_info))
 				ufs_qcom_dev_ref_clk_ctrl(host, true);
+			if (kalama)
+				return host->h8_mux_error;
 		} else {
-			if (ufs_qcom_is_link_hibern8(hba))
+			if (ufs_qcom_is_link_hibern8(hba)) {
+				if (kalama) {
+					err = ufs_qcom_phy_set_src_clk_h8_enter(phy);
+					if (err)
+						return err;
+				}
 				ufs_qcom_disable_lane_clks(host);
+			}
 
-			ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MIN][0][0].mem_bw,
-					    ufs_qcom_bw_table[MODE_MIN][0][0].cfg_bw);
+			return ufs_qcom_icc_set_bw(host, MODE_MIN, 0, 0);
 		}
 		break;
 	}
@@ -1483,12 +2068,24 @@ static int ufs_qcom_icc_init(struct ufs_qcom_host *host)
 	 * device. Ideally, a minimal interconnect vote would suffice for the
 	 * initialization, but a max vote would allow faster initialization.
 	 */
-	ret = ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MAX][0][0].mem_bw,
-				  ufs_qcom_bw_table[MODE_MAX][0][0].cfg_bw);
+	ret = ufs_qcom_read_icc_table(host);
+	if (ret)
+		return dev_err_probe(dev, ret, "Invalid UFS interconnect table\n");
+	ret = ufs_qcom_icc_set_bw(host, MODE_MAX, 0, 0);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to set bandwidth request\n");
 
 	return 0;
+}
+
+static void ufs_qcom_release_kalama_phy(void *data)
+{
+	struct phy *phy = data;
+
+	if (phy->power_count && phy_power_off(phy))
+		return;
+	if (phy->init_count)
+		phy_exit(phy);
 }
 
 /**
@@ -1507,7 +2104,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	struct device *dev = hba->dev;
 	struct ufs_qcom_host *host;
 	struct ufs_clk_info *clki;
-	const struct ufs_qcom_drvdata *drvdata = of_device_get_match_data(hba->dev);
+	const struct ufs_qcom_drvdata *drvdata = ufs_qcom_get_drvdata(hba->dev);
 
 	host = devm_kzalloc(dev, sizeof(*host), GFP_KERNEL);
 	if (!host)
@@ -1561,9 +2158,30 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	host->dev_ref_clk_en_mask = BIT(26);
 
 	list_for_each_entry(clki, &hba->clk_list_head, list) {
-		if (!strcmp(clki->name, "core_clk_unipro"))
+		if (!strcmp(clki->name, "core_clk_unipro")) {
 			clki->keep_link_active = true;
+			host->unipro_clki = clki;
+		} else if (!strcmp(clki->name, "ref_clk")) {
+			host->ref_clki = clki;
+		}
 	}
+
+	if (ufs_qcom_is_kalama_phy(host->generic_phy)) {
+		if (!host->unipro_clki || !host->ref_clki) {
+			err = dev_err_probe(dev, -EINVAL, "Missing UniPro or reference clock\n");
+			goto out_variant_clear;
+		}
+
+		/* Enter hardware Hibern8 after 5 ms, ahead of software clock gating. */
+		hba->ahit = FIELD_PREP(UFSHCI_AHIBERN8_TIMER_MASK, 5) |
+			    FIELD_PREP(UFSHCI_AHIBERN8_SCALE_MASK, 3);
+		hba->clk_gating.delay_ms_perf = 50;
+		hba->clk_gating.delay_ms_pwr_save = 10;
+	}
+
+	err = ufs_qcom_init_kalama_rails(host);
+	if (err)
+		goto out_variant_clear;
 
 	err = ufs_qcom_init_lane_clks(host);
 	if (err)
@@ -1579,7 +2197,17 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	if (err)
 		goto out_variant_clear;
 
-	ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
+	/* Keep one Kalama PHY init reference across HCE and clock gating. */
+	if (ufs_qcom_is_kalama_phy(host->generic_phy)) {
+		err = phy_init(host->generic_phy);
+		if (!err)
+			err = devm_add_action_or_reset(dev, ufs_qcom_release_kalama_phy,
+						       host->generic_phy);
+	} else {
+		err = ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
+	}
+	if (err)
+		goto out_variant_clear;
 
 	ufs_qcom_get_default_testbus_cfg(host);
 	err = ufs_qcom_testbus_config(host);
@@ -1588,7 +2216,13 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 		dev_warn(dev, "%s: failed to configure the testbus %d\n",
 				__func__, err);
 
-	if (drvdata && drvdata->no_phy_retention)
+	/*
+	 * The downstream Kalama PHY has its own Hibern8 clock and rail
+	 * sequence and requires the sleep/Hibern8 system-suspend policy.
+	 * The upstream QMP PHY requires full power-down.
+	 */
+	if (drvdata && drvdata->no_phy_retention &&
+	    !ufs_qcom_is_kalama_phy(host->generic_phy))
 		hba->spm_lvl = UFS_PM_LVL_5;
 
 	return 0;
@@ -1602,10 +2236,16 @@ out_variant_clear:
 static void ufs_qcom_exit(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	struct phy *phy = host->generic_phy;
 
 	ufs_qcom_disable_lane_clks(host);
-	phy_power_off(host->generic_phy);
-	phy_exit(host->generic_phy);
+	if (ufs_qcom_is_kalama_phy(phy)) {
+		/* Devres retries if a provider rejects the final power-off. */
+		ufs_qcom_release_kalama_phy(phy);
+	} else {
+		phy_power_off(phy);
+		phy_exit(phy);
+	}
 }
 
 /**
@@ -1808,7 +2448,7 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba, bool scale_up,
 				     enum ufs_notify_change_status status)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-	int err;
+	int err, exit_err;
 
 	/* check the host controller state before sending hibern8 cmd */
 	if (!ufshcd_is_hba_active(hba))
@@ -1823,27 +2463,23 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba, bool scale_up,
 		else
 			err = ufs_qcom_clk_scale_down_pre_change(hba);
 
-		if (err) {
-			ufshcd_uic_hibern8_exit(hba);
-			return err;
-		}
+		if (!err)
+			return 0;
 	} else {
 		if (scale_up)
 			err = ufs_qcom_clk_scale_up_post_change(hba);
 		else
 			err = ufs_qcom_clk_scale_down_post_change(hba, target_freq);
 
-
-		if (err) {
-			ufshcd_uic_hibern8_exit(hba);
-			return err;
-		}
-
-		ufs_qcom_icc_update_bw(host);
-		ufshcd_uic_hibern8_exit(hba);
+		if (!err)
+			err = ufs_qcom_icc_update_bw(host);
 	}
 
-	return 0;
+	exit_err = ufshcd_uic_hibern8_exit(hba);
+	if (err)
+		return err;
+	/* UIC power-control failures may carry a positive UPMCRS code. */
+	return exit_err > 0 ? -EIO : exit_err;
 }
 
 static void ufs_qcom_enable_test_bus(struct ufs_qcom_host *host)
@@ -2143,10 +2779,12 @@ static void ufs_qcom_config_scaling_param(struct ufs_hba *hba,
 					struct devfreq_dev_profile *p,
 					struct devfreq_simple_ondemand_data *d)
 {
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+
 	p->polling_ms = 60;
 	p->timer = DEVFREQ_TIMER_DELAYED;
 	d->upthreshold = 70;
-	d->downdifferential = 5;
+	d->downdifferential = ufs_qcom_is_kalama_phy(host->generic_phy) ? 65 : 5;
 
 	hba->clk_scaling.suspend_on_no_request = true;
 }
@@ -2781,6 +3419,7 @@ static const struct ufs_hba_variant_ops ufs_hba_qcom_vops = {
 	.clk_scale_notify	= ufs_qcom_clk_scale_notify,
 	.setup_clocks           = ufs_qcom_setup_clocks,
 	.hce_enable_notify      = ufs_qcom_hce_enable_notify,
+	.hibern8_notify         = ufs_qcom_hibern8_notify,
 	.link_startup_notify    = ufs_qcom_link_startup_notify,
 	.negotiate_pwr_mode	= ufs_qcom_negotiate_pwr_mode,
 	.pwr_change_notify	= ufs_qcom_pwr_change_notify,
@@ -2836,11 +3475,6 @@ static void ufs_qcom_remove(struct platform_device *pdev)
 	if (host->esi_enabled)
 		platform_device_msi_free_irqs_all(hba->dev);
 }
-
-static const struct ufs_qcom_drvdata ufs_qcom_sm8550_drvdata = {
-	.quirks = UFSHCD_QUIRK_BROKEN_LSDBS_CAP,
-	.no_phy_retention = true,
-};
 
 static const struct of_device_id ufs_qcom_of_match[] __maybe_unused = {
 	{ .compatible = "qcom,ufshc" },

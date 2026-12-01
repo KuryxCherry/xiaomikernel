@@ -17,6 +17,7 @@
 #include <linux/gfp.h>
 #include <linux/huge_mm.h>
 #include <linux/iommu.h>
+#include <linux/qcom-iommu-util.h>
 #include <linux/iommu-dma.h>
 #include <linux/iova.h>
 #include <linux/irq.h>
@@ -687,6 +688,45 @@ static int iommu_dma_init_domain(struct iommu_domain *domain, struct device *dev
 	base_pfn = max_t(unsigned long, base_pfn,
 			 domain->geometry.aperture_start >> order);
 
+	/* Kalama firmware partitions each DMA context bank into an ordinary
+	 * DMA window and private IOVAs managed by the DSP or camera driver.
+	 */
+	if (of_device_is_compatible(dev->of_node, "qcom,msm-fastrpc-compute-cb") ||
+	    of_device_is_compatible(dev->of_node, "qcom,msm-audio-ion") ||
+	    (of_device_is_compatible(dev->of_node, "qcom,msm-cam-smmu-cb") &&
+	     of_property_present(dev->of_node, "qcom,iommu-dma-addr-pool"))) {
+		u64 base, length, end;
+
+		if (of_device_is_compatible(dev->of_node, "qcom,msm-cam-smmu-cb")) {
+			u64 pool[2];
+
+			ret = of_property_read_u64_array(dev->of_node, "qcom,iommu-dma-addr-pool",
+							pool, ARRAY_SIZE(pool));
+			if (ret)
+				return ret;
+			base = pool[0];
+			length = pool[1];
+		} else {
+			u32 pool[2];
+
+			ret = of_property_read_u32_array(dev->of_node, "qcom,iommu-dma-addr-pool",
+							pool, ARRAY_SIZE(pool));
+			if (ret || (u64)pool[0] + pool[1] > BIT_ULL(32))
+				return -EINVAL;
+			base = pool[0];
+			length = pool[1];
+		}
+
+		if (!length || check_add_overflow(base, length - 1, &end) ||
+		    !IS_ALIGNED(base | length, 1UL << order) ||
+		    (base >> order) > ULONG_MAX)
+			return -EINVAL;
+		base_pfn = max(base_pfn, (unsigned long)(base >> order));
+		dev->bus_dma_limit = min_not_zero(dev->bus_dma_limit, end);
+		if (base_pfn > (min(dev->bus_dma_limit, domain->geometry.aperture_end) >> order))
+			return -EINVAL;
+	}
+
 	/* start_pfn is always nonzero for an already-initialised domain */
 	if (iovad->start_pfn) {
 		if (1UL << order != iovad->granule ||
@@ -737,6 +777,8 @@ static int dma_info_to_prot(enum dma_data_direction dir, bool coherent,
 
 	if (attrs & DMA_ATTR_PRIVILEGED)
 		prot |= IOMMU_PRIV;
+	if (attrs & DMA_ATTR_SYS_CACHE_ONLY)
+		prot |= IOMMU_SYS_CACHE;
 
 	trace_android_rvh_iommu_dma_info_to_prot(attrs, &prot);
 
@@ -751,6 +793,17 @@ static int dma_info_to_prot(enum dma_data_direction dir, bool coherent,
 		return 0;
 	}
 }
+
+int qcom_iommu_dma_enable_best_fit(struct device *dev)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+
+	if (!domain || domain->cookie_type != IOMMU_COOKIE_DMA_IOVA || !domain->iova_cookie)
+		return -EINVAL;
+	WRITE_ONCE(domain->iova_cookie->iovad.best_fit, true);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_dma_enable_best_fit);
 
 static dma_addr_t iommu_dma_alloc_iova(struct iommu_domain *domain,
 		size_t size, u64 dma_limit, struct device *dev)

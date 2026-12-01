@@ -14,9 +14,11 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/rpmsg.h>
+#include <linux/rpmsg/qcom_glink.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/wait.h>
+#include <linux/termios.h>
 #include <linux/workqueue.h>
 #include <linux/mailbox_client.h>
 
@@ -187,6 +189,9 @@ struct glink_channel {
 	struct completion open_ack;
 	struct completion open_req;
 
+	struct mutex sig_lock;
+	u32 local_sigs;
+	u32 remote_sigs;
 	struct mutex intent_req_lock;
 	int intent_req_result;
 	bool intent_received;
@@ -207,6 +212,7 @@ static const struct rpmsg_endpoint_ops glink_endpoint_ops;
 #define GLINK_CMD_RX_INTENT_REQ		7
 #define GLINK_CMD_RX_INTENT_REQ_ACK	8
 #define GLINK_CMD_TX_DATA		9
+#define GLINK_CMD_TX_DATA_ZERO_COPY	10
 #define GLINK_CMD_CLOSE_ACK		11
 #define GLINK_CMD_TX_DATA_CONT		12
 #define GLINK_CMD_READ_NOTIF		13
@@ -234,6 +240,7 @@ static struct glink_channel *qcom_glink_alloc_channel(struct qcom_glink *glink,
 	/* Setup glink internal glink_channel data */
 	spin_lock_init(&channel->recv_lock);
 	spin_lock_init(&channel->intent_lock);
+	mutex_init(&channel->sig_lock);
 	mutex_init(&channel->intent_req_lock);
 
 	channel->glink = glink;
@@ -1013,6 +1020,111 @@ advance_rx:
 	return ret;
 }
 
+struct qcom_glink_window {
+	struct list_head node;
+	void *cpu;
+	phys_addr_t phys;
+	size_t size;
+};
+
+static LIST_HEAD(modem_windows);
+static DEFINE_MUTEX(modem_windows_lock);
+
+struct qcom_glink_window *qcom_glink_register_modem_window(void *cpu,
+							   phys_addr_t phys, size_t size)
+{
+	struct qcom_glink_window *window;
+
+	if (!cpu || !size)
+		return ERR_PTR(-EINVAL);
+	window = kmalloc(sizeof(*window), GFP_KERNEL);
+	if (!window)
+		return ERR_PTR(-ENOMEM);
+	window->cpu = cpu;
+	window->phys = phys;
+	window->size = size;
+	mutex_lock(&modem_windows_lock);
+	list_add_rcu(&window->node, &modem_windows);
+	mutex_unlock(&modem_windows_lock);
+	return window;
+}
+EXPORT_SYMBOL_GPL(qcom_glink_register_modem_window);
+
+void qcom_glink_unregister_modem_window(struct qcom_glink_window *window)
+{
+	if (!window)
+		return;
+	mutex_lock(&modem_windows_lock);
+	list_del_rcu(&window->node);
+	mutex_unlock(&modem_windows_lock);
+	synchronize_rcu();
+	kfree(window);
+}
+EXPORT_SYMBOL_GPL(qcom_glink_unregister_modem_window);
+
+static int qcom_glink_rx_modem_window(struct qcom_glink *glink, size_t avail)
+{
+	struct {
+		struct glink_msg_hdr msg;
+		__le32 pool, size;
+		__le64 addr;
+	} __packed hdr;
+	struct glink_core_rx_intent *intent;
+	struct qcom_glink_window *window;
+	struct glink_channel *channel;
+	unsigned long flags;
+	u32 size;
+	u64 addr;
+
+	if (avail < sizeof(hdr))
+		return -EAGAIN;
+	qcom_glink_rx_peek(glink, &hdr, 0, sizeof(hdr));
+	if (!(glink->features & GLINK_FEATURE_ZERO_COPY))
+		goto consume;
+	size = le32_to_cpu(hdr.size);
+	addr = le64_to_cpu(hdr.addr);
+	spin_lock_irqsave(&glink->idr_lock, flags);
+	channel = idr_find(&glink->rcids, le16_to_cpu(hdr.msg.param1));
+	if (channel)
+		kref_get(&channel->refcount);
+	spin_unlock_irqrestore(&glink->idr_lock, flags);
+	if (!channel)
+		goto consume;
+	spin_lock_irqsave(&channel->intent_lock, flags);
+	intent = idr_find(&channel->liids, le32_to_cpu(hdr.msg.param2));
+	spin_unlock_irqrestore(&channel->intent_lock, flags);
+	if (!intent || intent->size)
+		goto put;
+
+	/* RPMsg callbacks consume the data synchronously. A withdrawing QMI
+	 * allocation must wait until the last callback returns before reclaim.
+	 */
+	rcu_read_lock();
+	list_for_each_entry_rcu(window, &modem_windows, node) {
+		u64 offset;
+
+		if (addr < window->phys || !size || size > window->size)
+			continue;
+		offset = addr - window->phys;
+		if (offset > window->size - size)
+			continue;
+		dma_rmb();
+		spin_lock_irqsave(&channel->recv_lock, flags);
+		if (channel->ept.cb)
+			channel->ept.cb(channel->ept.rpdev, window->cpu + offset,
+					size, channel->ept.priv, RPMSG_ADDR_ANY);
+		spin_unlock_irqrestore(&channel->recv_lock, flags);
+		break;
+	}
+	rcu_read_unlock();
+	qcom_glink_rx_done(glink, channel, intent);
+put:
+	kref_put(&channel->refcount, qcom_glink_channel_release);
+consume:
+	qcom_glink_rx_advance(glink, sizeof(hdr));
+	return 0;
+}
+
 static void qcom_glink_rx_read_notif(struct qcom_glink *glink)
 {
 	trace_qcom_glink_cmd_read_notif_rx(glink->label);
@@ -1115,32 +1227,58 @@ static int qcom_glink_rx_open_ack(struct qcom_glink *glink, unsigned int lcid)
 	return 0;
 }
 
-/**
- * qcom_glink_set_flow_control() - convert a signal cmd to wire format and transmit
- * @ept:	Rpmsg endpoint for channel.
- * @pause:	Pause transmission
- * @dst:	destination address of the endpoint
- *
- * Return: 0 on success or standard Linux error code.
- */
-static int qcom_glink_set_flow_control(struct rpmsg_endpoint *ept, bool pause, u32 dst)
+int qcom_glink_get_signals(struct rpmsg_endpoint *ept)
 {
-	struct glink_channel *channel = to_glink_channel(ept);
-	struct qcom_glink *glink = channel->glink;
+	struct glink_channel *channel;
+
+	if (ept->ops != &glink_endpoint_ops)
+		return -EOPNOTSUPP;
+	channel = to_glink_channel(ept);
+	return READ_ONCE(channel->remote_sigs);
+}
+EXPORT_SYMBOL_GPL(qcom_glink_get_signals);
+
+int qcom_glink_update_signals(struct rpmsg_endpoint *ept, u32 set, u32 clear)
+{
+	struct glink_channel *channel;
+	struct qcom_glink *glink;
 	struct glink_msg msg;
-	u32 sigs = 0;
+	u32 sigs, native;
+	int ret;
 
-	if (pause)
-		sigs |= NATIVE_DTR_SIG | NATIVE_RTS_SIG;
-
+	if (ept->ops != &glink_endpoint_ops)
+		return -EOPNOTSUPP;
+	channel = to_glink_channel(ept);
+	glink = channel->glink;
+	mutex_lock(&channel->sig_lock);
+	sigs = (channel->local_sigs & ~clear) | set;
+	native = sigs & 0xfff;
+	if (sigs & TIOCM_DTR)
+		native |= NATIVE_DTR_SIG;
+	if (sigs & TIOCM_RTS)
+		native |= NATIVE_RTS_SIG;
+	if (sigs & TIOCM_CD)
+		native |= BIT(29);
+	if (sigs & TIOCM_RI)
+		native |= BIT(28);
 	msg.cmd = cpu_to_le16(GLINK_CMD_SIGNALS);
 	msg.param1 = cpu_to_le16(channel->lcid);
-	msg.param2 = cpu_to_le32(sigs);
-
+	msg.param2 = cpu_to_le32(native);
 	trace_qcom_glink_cmd_signal_tx(glink->label, channel->name,
-				       channel->lcid, channel->rcid, sigs);
+				       channel->lcid, channel->rcid, native);
+	ret = qcom_glink_tx(glink, &msg, sizeof(msg), NULL, 0, true);
+	if (!ret)
+		WRITE_ONCE(channel->local_sigs, sigs);
+	mutex_unlock(&channel->sig_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_glink_update_signals);
 
-	return qcom_glink_tx(glink, &msg, sizeof(msg), NULL, 0, true);
+static int qcom_glink_set_flow_control(struct rpmsg_endpoint *ept, bool pause, u32 dst)
+{
+	u32 flow = TIOCM_DTR | TIOCM_RTS;
+
+	return qcom_glink_update_signals(ept, pause ? flow : 0, flow);
 }
 
 static void qcom_glink_handle_signals(struct qcom_glink *glink,
@@ -1163,7 +1301,12 @@ static void qcom_glink_handle_signals(struct qcom_glink *glink,
 		return;
 	}
 
-	enable = sigs & NATIVE_DSR_SIG || sigs & NATIVE_CTS_SIG;
+	enable = sigs & (NATIVE_DSR_SIG | NATIVE_CTS_SIG);
+	WRITE_ONCE(channel->remote_sigs, (sigs & 0xfff) |
+		   (sigs & NATIVE_DSR_SIG ? TIOCM_DSR : 0) |
+		   (sigs & NATIVE_CTS_SIG ? TIOCM_CTS : 0) |
+		   (sigs & BIT(29) ? TIOCM_CD : 0) |
+		   (sigs & BIT(28) ? TIOCM_RI : 0));
 
 	if (channel->ept.flow_cb)
 		channel->ept.flow_cb(channel->ept.rpdev, channel->ept.priv, enable);
@@ -1210,6 +1353,9 @@ void qcom_glink_native_rx(struct qcom_glink *glink)
 		case GLINK_CMD_TX_DATA:
 		case GLINK_CMD_TX_DATA_CONT:
 			ret = qcom_glink_rx_data(glink, avail);
+			break;
+		case GLINK_CMD_TX_DATA_ZERO_COPY:
+			ret = qcom_glink_rx_modem_window(glink, avail);
 			break;
 		case GLINK_CMD_READ_NOTIF:
 			qcom_glink_rx_read_notif(glink);

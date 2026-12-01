@@ -1414,6 +1414,50 @@ config SM_LPASSCC_6115
 	  Say Y if you want to toggle LPASS-adjacent resets within
 	  this clock controller to reset the LPASS subsystem.
 
+config KALAMA_GPUCC
+	tristate "Kalama gpu clock controller"
+	depends on ARM64 || COMPILE_TEST
+	depends on REGULATOR && PM
+	help
+	  Provide clocks, resets and RPMh voltage votes for the Kalama gpu subsystem.
+
+config KALAMA_CAMCC
+	tristate "Kalama cam clock controller"
+	depends on ARM64 || COMPILE_TEST
+	depends on REGULATOR && PM
+	help
+	  Provide clocks, resets and RPMh voltage votes for the Kalama cam subsystem.
+
+config KALAMA_VIDEOCC
+	tristate "Kalama video clock controller"
+	depends on ARM64 || COMPILE_TEST
+	depends on REGULATOR && PM
+	help
+	  Provide clocks, resets and RPMh voltage votes for the Kalama video subsystem.
+
+config KALAMA_DISPCC
+	tristate "Kalama downstream display clock controller"
+	depends on ARM64 || COMPILE_TEST
+	depends on REGULATOR && PM
+	help
+	  Display clock, reset and RPMh corner control for boards using
+	  Qualcomm's Kalama display subsystem binding.
+
+config KALAMA_GCC
+	tristate "Kalama downstream Global Clock Controller"
+	depends on ARM64 || COMPILE_TEST
+	depends on REGULATOR
+	help
+	  Clocks, resets and RPMh corner votes for boards with the Qualcomm
+	  Kalama GCC binding, including the v2 SDCC2 clock configuration.
+
+config KALAMA_TCSRCC
+	tristate "Kalama downstream TCSR clock controller"
+	depends on ARM64 || COMPILE_TEST
+	help
+	  Reference clock gates for PCIe, UFS and USB on boards using the
+	  Qualcomm Kalama device tree without a parent clock specifier.
+
 config SM_TCSRCC_8550
 	tristate "SM8550 TCSR Clock Controller"
 	depends on ARM64 || COMPILE_TEST

@@ -553,6 +553,7 @@ int mhi_init_mmio(struct mhi_controller *mhi_cntrl)
 	/* Setup wake db */
 	mhi_cntrl->wake_db = base + val + (8 * MHI_DEV_WAKE_DB);
 	mhi_cntrl->wake_set = false;
+	mhi_bw_setup(mhi_cntrl, val);
 
 	/* Setup channel db address for each channel in tre_ring */
 	mhi_chan = mhi_cntrl->mhi_chan;
@@ -745,6 +746,11 @@ static int parse_ev_cfg(struct mhi_controller *mhi_cntrl,
 		case MHI_ER_DATA:
 			mhi_event->process_event = mhi_process_data_event_ring;
 			break;
+#ifdef CONFIG_MHI_BUS_MISC
+		case MHI_ER_BW_SCALE:
+			INIT_WORK(&mhi_event->bw_work, mhi_bw_work);
+			fallthrough;
+#endif
 		case MHI_ER_CTRL:
 			mhi_event->process_event = mhi_process_ctrl_ev_ring;
 			break;
@@ -1262,7 +1268,7 @@ struct mhi_device *mhi_alloc_device(struct mhi_controller *mhi_cntrl)
 	}
 
 	mhi_dev->mhi_cntrl = mhi_cntrl;
-	mhi_dev->dev_wake = 0;
+	atomic_set(&mhi_dev->dev_wake, 0);
 
 	return mhi_dev;
 }
@@ -1407,7 +1413,7 @@ static int mhi_driver_remove(struct device *dev)
 		mutex_unlock(&mhi_chan->mutex);
 	}
 
-	while (mhi_dev->dev_wake)
+	while (atomic_read(&mhi_dev->dev_wake))
 		mhi_device_put(mhi_dev);
 
 	return 0;

@@ -4,6 +4,51 @@
 #
 menu "Qualcomm SoC drivers"
 
+config QCOM_APSS_MINIDUMP
+	tristate "Qualcomm APSS firmware crash regions"
+	depends on ARM64 && OF && QCOM_SMEM
+	help
+	  Publish explicitly registered kernel diagnostic buffers to the
+	  bootloader's APSS minidump table in Qualcomm shared memory.
+
+config QCOM_SYSMON_SUBSYSTEM_STATS
+	tristate "Qualcomm DSP firmware statistics"
+	depends on ARM64 && QCOM_SMEM
+
+config QCOM_RIMPS_LOG
+	tristate "Qualcomm RIMPS CPU co-processor logs"
+	depends on MAILBOX && OF
+
+config QCOM_ADSP_SLEEPMON
+	tristate "Qualcomm audio DSP sleep monitor"
+	depends on QCOM_SYSMON_SUBSYSTEM_STATS && RPMSG && PM
+
+config QCOM_KALAMA_CDSPRM
+	tristate "Kalama compute DSP resource manager"
+	depends on ARM64 && ARCH_QCOM && RPMSG && ARM_ARCH_TIMER
+	help
+	  Serve time-limited host latency requests and negotiate the process
+	  domain policy for the compute DSP over its GLINK channel.
+
+config QCOM_MODEM_MEMSHARE
+	tristate "Qualcomm modem heap memory service"
+	depends on ARCH_QCOM && OF_RESERVED_MEM && QCOM_SCM
+	depends on QCOM_QMI_HELPERS && QCOM_RPROC_COMMON && RPMSG_QCOM_GLINK
+	help
+	  Service modem heap requests over QRTR and grant access to physically
+	  contiguous allocations according to each board-defined client.
+
+config SPS
+	tristate "Qualcomm NDP BAM Smart Peripheral Switch"
+	depends on ARCH_QCOM && OF
+	select GENERIC_ALLOCATOR
+	help
+	  Provide descriptor rings, completion events and pipe management for
+	  Qualcomm peripherals attached to a no-data-path Bus Access Manager.
+
+config SPS_SUPPORT_NDP_BAM
+	def_bool SPS != n
+
 config QCOM_AOSS_QMP
 	tristate "Qualcomm AOSS Driver"
 	depends on ARCH_QCOM || COMPILE_TEST
@@ -160,6 +205,14 @@ config QCOM_RPM_MASTER_STATS
 
 	  Say y here if you intend to debug or monitor platform sleep.
 
+config QCOM_RUN_QUEUE_STATS
+	tristate "Qualcomm deferred tick notification for IRQ balancing"
+	depends on SMP && SYSFS && ANDROID_VENDOR_HOOKS
+	help
+	  Provide the CPU0 rq-stats/def_timer_ms sysfs interface used by
+	  Qualcomm's userspace IRQ balancer. Pollers are notified as jiffies
+	  advance, allowing idle CPUs to stay asleep.
+
 config QCOM_RPMH
 	tristate "Qualcomm RPM-Hardened (RPMH) Communication"
 	depends on ARCH_QCOM || COMPILE_TEST
@@ -170,6 +223,19 @@ config QCOM_RPMH
 	  internal bus to transmit state requests for shared resources. A set
 	  of hardware components aggregate requests for these resources and
 	  help apply the aggregated state on the resource.
+
+
+config MSM_SPCOM
+	tristate "Qualcomm secure processor RPMSG character devices"
+	depends on QCOM_SPSS && RPMSG && DMA_SHARED_BUFFER && IPC_LOGGING
+
+config MSM_SPSS_UTILS
+	tristate "Qualcomm secure processor provisioning interface"
+	depends on QCOM_SPSS
+
+config QSEE_IPC_IRQ_BRIDGE
+	tristate "QSEE IPC interrupt bridge"
+	depends on OF && QCOM_RPROC_COMMON && IPC_LOGGING
 
 config QCOM_SMEM
 	tristate "Qualcomm Shared Memory Manager (SMEM)"
@@ -286,6 +352,44 @@ config QCOM_INLINE_CRYPTO_ENGINE
 	tristate
 	select QCOM_SCM
 
+config MSM_PERFORMANCE
+	tristate "Qualcomm graphics performance events"
+	depends on SYSFS
+	help
+	  Report graphics queue, submission and retirement timestamps for the
+	  process selected by the Qualcomm performance HAL.
+
+source "drivers/soc/qcom/dcvs/Kconfig"
+source "drivers/soc/qcom/mem_buf/Kconfig"
+
+config QCOM_SECURE_BUFFER
+	tristate "Qualcomm secure buffer VM assignments"
+	depends on ARM64 && OF && QCOM_SCM
+	help
+	  Transfer ownership of scatter-gather buffers to peripheral VMs using
+	  SCM, including secure video, camera and compute DSP buffers.
+
+config QCOM_KALAMA_HWKM
+	bool "Qualcomm Kalama UFS hardware-wrapped key protocol"
+	depends on QCOM_INLINE_CRYPTO_ENGINE && MAILBOX && OF
+	help
+	  Use the Kalama TME mailbox for transport key broadcasts and the
+	  UFS HWKM v2 secure monitor interface for KeyMint-provisioned keys.
+
+config MSM_QBT_HANDLER
+	tristate "Qualcomm ultrasonic fingerprint event interface"
+	depends on ARM64 && OF && INPUT && GPIOLIB && REGULATOR
+	help
+	  Provide touchscreen and GPIO finger-detection events and the IPC
+	  character device used by the Qualcomm ultrasonic fingerprint HAL.
+
+config QCOM_PANEL_EVENT_NOTIFIER
+	tristate "Qualcomm display panel event notifier"
+	depends on DRM
+	help
+	  Deliver synchronous blank, low-power and refresh-rate notifications
+	  to clients of the primary and secondary Qualcomm display panels.
+
 config QCOM_PBS
 	tristate "PBS trigger support for Qualcomm Technologies, Inc. PMICS"
 	depends on SPMI
@@ -304,3 +408,54 @@ config QCOM_UBWC_CONFIG
 	  (UBWC) engines across various IP blocks, which need to be initialized
 	  with coherent configuration data. This module functions as a single
 	  source of truth for that information.
+
+config QTI_PMIC_PON_LOG
+	tristate "Qualcomm PMIC power-on history"
+	depends on NVMEM
+
+config QCOM_CPUSS_SLEEP_STATS
+	tristate "Qualcomm CPU subsystem residency counters"
+	depends on QCOM_SCM && DEBUG_FS
+
+config QCOM_SOC_SLEEP_STATS
+	tristate "Qualcomm RPMh and DDR residency statistics"
+	depends on QCOM_SMEM && QCOM_KALAMA_QMP
+
+config QCOM_SUBSYSTEM_SLEEP_STATS
+	tristate "Qualcomm subsystem residency character device"
+	depends on QCOM_SOC_SLEEP_STATS
+
+config QCOM_SMP2P_SLEEPSTATE
+	tristate "Qualcomm ADSP sleep-state notification"
+	depends on SUSPEND && QCOM_SMP2P
+
+config QCOM_PMU_LIB
+	tristate "Qualcomm CPU and LLCC event sampling"
+	depends on QCOM_LLCC_PMU && ARM_PMU && ANDROID_VENDOR_HOOKS
+
+config QCOM_MEMLAT
+	tristate "Qualcomm memory-latency governor"
+	depends on QCOM_PMU_LIB && QCOM_DCVS
+
+config QCOM_BWMON
+	tristate "Qualcomm DDR and LLCC bandwidth monitoring"
+	depends on QCOM_DCVS
+
+config QTI_PMU_SCMI_CLIENT
+	tristate "Qualcomm firmware PMU event sharing"
+	depends on QCOM_PMU_LIB && QTI_SCMI_PMU_PROTOCOL
+
+config QTI_HW_MEMLAT_SCMI_CLIENT
+	tristate "Qualcomm firmware-assisted memory-latency governor"
+	depends on QCOM_MEMLAT && QTI_SCMI_MEMLAT_PROTOCOL
+
+config QCOM_GLINK_PKT
+	tristate "Qualcomm Android GLINK packet ports"
+	depends on RPMSG_QCOM_GLINK
+	help
+	  Expose modem and DSP packet channels named by qcom,glinkpkt
+	  firmware as character devices with modem signals and framed reads.
+
+config MSM_BOOT_STATS
+	tristate "Qualcomm SM8550 boot timing in IMEM"
+	depends on ARM64 && OF

@@ -517,6 +517,8 @@ enum clk_gating_state {
  * @is_initialized: Indicates whether clock gating is initialized or not
  * @active_reqs: number of requests that are pending and should be waited for
  * completion before gating clocks.
+ * @delay_ms_perf: optional gate delay at maximum clock rate, zero for fixed delay
+ * @delay_ms_pwr_save: gate delay at the reduced clock rate
  */
 struct ufs_clk_gating {
 	struct delayed_work gate_work;
@@ -534,7 +536,7 @@ struct ufs_clk_gating {
 	bool is_initialized;
 	int active_reqs;
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE2(1, u32 delay_ms_perf, u32 delay_ms_pwr_save);
 };
 
 /**
@@ -826,6 +828,9 @@ enum ufshcd_quirks {
 	 * allowed by M-PHY spec ver 6.0.
 	 */
 	UFSHCD_QUIRK_EXTENDED_TX_EQTR_ADAPT_LENGTH_L0L1L2L3	= 1 << 28,
+
+	/* A failed clock transition leaves the link or its UniPro timers indeterminate. */
+	UFSHCD_QUIRK_REINIT_ON_CLK_SCALE_FAILURE	= 1 << 29,
 };
 
 enum ufshcd_android_quirks {
@@ -1647,6 +1652,7 @@ void ufshcd_auto_hibern8_update(struct ufs_hba *hba, u32 ahit);
 void ufshcd_fixup_dev_quirks(struct ufs_hba *hba,
 			     const struct ufs_dev_quirk *fixups);
 
+int ufshcd_hold_checked(struct ufs_hba *hba);
 void ufshcd_hold(struct ufs_hba *hba);
 void ufshcd_release(struct ufs_hba *hba);
 

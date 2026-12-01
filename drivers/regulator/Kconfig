@@ -25,6 +25,10 @@ menuconfig REGULATOR
 
 if REGULATOR
 
+config REGULATOR_QTI_OCP_NOTIFIER
+	tristate "Qualcomm PMIC overcurrent notifier"
+	depends on OF && NVMEM && IPC_LOGGING
+
 config REGULATOR_DEBUG
 	bool "Regulator debug support"
 	help
@@ -1093,6 +1097,13 @@ config REGULATOR_PWM
 	  This driver supports PWM controlled voltage regulators. PWM
 	  duty cycle can increase or decrease the voltage.
 
+config REGULATOR_QCOM_PM8008_SPLIT
+	tristate "Qualcomm split-address PM8008 LDO regulators"
+	depends on MFD_QCOM_I2C_PMIC && OF
+	help
+	  Drive the chip enable and LDO register banks on Kalama camera boards
+	  which describe separate PM8008 I2C clients for each bank.
+
 config REGULATOR_QCOM_PM8008
 	tristate "Qualcomm PM8008 PMIC regulators"
 	depends on MFD_QCOM_PM8008
@@ -1123,6 +1134,30 @@ config REGULATOR_QCOM_RPM
 	  Say M here if you want to include support for the regulators on the
 	  Qualcomm RPM as a module. The module will be named
 	  "qcom_rpm-regulator".
+
+config REGULATOR_PROXY_CONSUMER
+	tristate "Qualcomm boot-time regulator proxy votes"
+	depends on OF
+	help
+	  Hold the regulator votes specified by firmware until consumers bind.
+
+config REGULATOR_KALAMA_GDSC
+	tristate "Qualcomm Kalama GDSC regulators"
+	depends on ARCH_QCOM && OF && COMMON_CLK && INTERCONNECT
+	select MFD_SYSCON
+	select REGMAP_MMIO
+	select REGULATOR_PROXY_CONSUMER
+	help
+	  Control the power switches described as regulator supplies in
+	  downstream Kalama device trees, including the UFS host and PHY.
+
+config REGULATOR_KALAMA_RPMH
+	tristate "Qualcomm Kalama ARC, VRM and XOB regulators"
+	depends on OF && QCOM_RPMH && QCOM_COMMAND_DB
+	select REGULATOR_PROXY_CONSUMER
+	help
+	  Aggregate active and sleep votes from the separate regulator nodes
+	  in Qualcomm downstream device trees such as the Meizu m2391.
 
 config REGULATOR_QCOM_RPMH
 	tristate "Qualcomm Technologies, Inc. RPMh regulator driver"

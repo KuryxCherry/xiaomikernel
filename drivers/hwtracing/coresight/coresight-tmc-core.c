@@ -830,6 +830,9 @@ static int __tmc_probe(struct device *dev, struct resource *res)
 		dev_list = &etb_devs;
 		break;
 	case TMC_CONFIG_TYPE_ETR:
+		ret = tmc_kalama_csr_probe(dev, drvdata);
+		if (ret)
+			goto out;
 		desc.groups = coresight_etr_groups;
 		desc.type = CORESIGHT_DEV_TYPE_SINK;
 		desc.subtype.sink_subtype = CORESIGHT_DEV_SUBTYPE_SINK_SYSMEM;
@@ -885,6 +888,13 @@ static int __tmc_probe(struct device *dev, struct resource *res)
 		goto out;
 	}
 
+	ret = tmc_qdss_init(drvdata);
+	if (ret) {
+		misc_deregister(&drvdata->miscdev);
+		coresight_unregister(drvdata->csdev);
+		goto out;
+	}
+
 out:
 	if (is_tmc_crashdata_valid(drvdata) &&
 	    !tmc_prepare_crashdata(drvdata))
@@ -934,6 +944,7 @@ static void __tmc_remove(struct device *dev)
 	 * etb fops in this case, device is there until last file
 	 * handler to this device is closed.
 	 */
+	tmc_qdss_remove(drvdata);
 	misc_deregister(&drvdata->miscdev);
 	if (drvdata->crashdev.fops)
 		misc_deregister(&drvdata->crashdev);

@@ -440,6 +440,9 @@ static void coresight_disable_path_from(struct coresight_path *path,
 
 		switch (type) {
 		case CORESIGHT_DEV_TYPE_SINK:
+			if (sink_ops(csdev)->filter_path)
+				sink_ops(csdev)->filter_path(csdev, coresight_get_source(path),
+							    path->trace_id, false);
 			coresight_disable_sink(csdev);
 			break;
 		case CORESIGHT_DEV_TYPE_SOURCE:
@@ -526,6 +529,8 @@ int coresight_enable_path(struct coresight_path *path, enum cs_mode mode,
 				coresight_disable_helpers(csdev, path);
 				goto out;
 			}
+			if (sink_ops(csdev)->filter_path)
+				sink_ops(csdev)->filter_path(csdev, source, path->trace_id, true);
 			break;
 		case CORESIGHT_DEV_TYPE_SOURCE:
 			/* sources are enabled from either sysFS or Perf */
@@ -1527,6 +1532,12 @@ char *coresight_alloc_device_name(struct coresight_dev_list *dict,
 	int idx;
 	char *name = NULL;
 	struct fwnode_handle **list;
+
+	const char *board_name;
+
+	/* Downstream firmware exposes these stable names to the Android trace HAL. */
+	if (!device_property_read_string(dev, "coresight-name", &board_name))
+		return devm_kstrdup(dev, board_name, GFP_KERNEL);
 
 	mutex_lock(&coresight_mutex);
 

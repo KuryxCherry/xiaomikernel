@@ -475,10 +475,14 @@ struct gpi_dev {
 	u32 max_gpii; /* maximum # of gpii instances available per gpi block */
 	u32 gpii_mask; /* gpii instances available for apps */
 	u32 ev_factor; /* ev ring length factor */
+	u32 static_mask;
+	bool legacy;
 	struct gpii *gpiis;
 };
 
 struct gchan {
+	u32 ring_entries;
+	bool irq_completion;
 	struct virt_dma_chan vc;
 	u32 chid;
 	u32 seid;
@@ -720,6 +724,8 @@ static inline void gpi_write_ch_db(struct gchan *gchan,
 	struct gpii *gpii = gchan->gpii;
 	phys_addr_t p_wp;
 
+	/* Ensure TRE writes to coherent ring memory complete before ringing DB */
+	wmb();
 	p_wp = to_physical(ring, wp);
 	gpi_write_reg(gpii, gchan->ch_cntxt_db_reg, p_wp);
 }
@@ -730,15 +736,22 @@ static inline void gpi_write_ev_db(struct gpii *gpii,
 {
 	phys_addr_t p_wp;
 
+	wmb();
 	p_wp = ring->phys_addr + (wp - ring->base);
 	gpi_write_reg(gpii, gpii->ev_cntxt_db_reg, p_wp);
 }
+
+static void gpi_process_events(struct gpii *gpii);
 
 /* process transfer completion interrupt */
 static void gpi_process_ieob(struct gpii *gpii)
 {
 	gpi_write_reg(gpii, gpii->ieob_clr_reg, BIT(0));
 
+	if (gpii->gchan[0].irq_completion || gpii->gchan[1].irq_completion) {
+		gpi_process_events(gpii);
+		return;
+	}
 	gpi_config_interrupts(gpii, MASK_IEOB_SETTINGS, 0);
 	tasklet_hi_schedule(&gpii->ev_task);
 }
@@ -973,6 +986,9 @@ static void gpi_process_imed_data_event(struct gchan *gchan,
 			goto gpi_free_desc;
 		else
 			return;
+	} else if (imed_event->code == MSM_GPI_TCE_EOB && !gpii->ieob_set &&
+		   gchan->protocol != QCOM_GPI_UART) {
+		goto gpi_free_desc;
 	}
 
 	if (imed_event->code == MSM_GPI_TCE_UNEXP_ERR)
@@ -981,8 +997,14 @@ static void gpi_process_imed_data_event(struct gchan *gchan,
 		result.result = DMA_TRANS_NOERROR;
 	result.residue = gpi_desc->len - imed_event->length;
 
+	spin_lock_irqsave(&gchan->vc.lock, flags);
+	list_del(&vd->node);
+	spin_unlock_irqrestore(&gchan->vc.lock, flags);
+
 	dma_cookie_complete(&vd->tx);
 	dmaengine_desc_get_callback_invoke(&vd->tx, &result);
+	kfree(gpi_desc);
+	return;
 
 gpi_free_desc:
 	spin_lock_irqsave(&gchan->vc.lock, flags);
@@ -1048,6 +1070,9 @@ static void gpi_process_xfer_compl_event(struct gchan *gchan,
 			goto gpi_free_desc;
 		else
 			return;
+	} else if (compl_event->code == MSM_GPI_TCE_EOB && !gpii->ieob_set &&
+		   gchan->protocol != QCOM_GPI_UART) {
+		goto gpi_free_desc;
 	}
 
 	if (compl_event->code == MSM_GPI_TCE_UNEXP_ERR) {
@@ -1060,8 +1085,14 @@ static void gpi_process_xfer_compl_event(struct gchan *gchan,
 	result.residue = gpi_desc->len - compl_event->length;
 	dev_dbg(gpii->gpi_dev->dev, "Residue %d\n", result.residue);
 
+	spin_lock_irqsave(&gchan->vc.lock, flags);
+	list_del(&vd->node);
+	spin_unlock_irqrestore(&gchan->vc.lock, flags);
+
 	dma_cookie_complete(&vd->tx);
 	dmaengine_desc_get_callback_invoke(&vd->tx, &result);
+	kfree(gpi_desc);
+	return;
 
 gpi_free_desc:
 	spin_lock_irqsave(&gchan->vc.lock, flags);
@@ -1069,6 +1100,64 @@ gpi_free_desc:
 	spin_unlock_irqrestore(&gchan->vc.lock, flags);
 	kfree(gpi_desc);
 	gpi_desc = NULL;
+}
+
+/* GENI M_IRQ error bits reported in I2C QUP_NOTIF events */
+#define GPI_I2C_QUP_ERR_MASK	(BIT(1) | BIT(2) | BIT(3) | BIT(10) | BIT(12) | BIT(13))
+
+static void gpi_process_qup_notif_event(struct gchan *gchan,
+					struct qup_notif_event *notif_event)
+{
+	struct gpii *gpii = gchan->gpii;
+	struct virt_dma_desc *vd = NULL;
+	struct gpi_desc *gpi_desc;
+	struct dmaengine_result result;
+	unsigned long flags;
+
+	dev_dbg(gpii->gpi_dev->dev, "QUP_NOTIF_EV_TYPE chid:%u status:0x%x\n",
+		notif_event->chid, notif_event->status);
+
+	if (gchan->protocol != QCOM_GPI_I2C ||
+	    !(notif_event->status & GPI_I2C_QUP_ERR_MASK))
+		return;
+
+	dev_warn_ratelimited(gpii->gpi_dev->dev,
+			     "I2C QUP_NOTIF error chid:%u status:0x%x\n",
+			     notif_event->chid, notif_event->status);
+
+	if (unlikely(gchan->pm_state != ACTIVE_STATE))
+		return;
+
+	/* For I2C read, the error notification arrives on TX while RX waits */
+	if (gchan->chid == GPI_TX_CHAN &&
+	    gpii->gchan[GPI_RX_CHAN].pm_state == ACTIVE_STATE) {
+		struct gchan *rx_chan = &gpii->gchan[GPI_RX_CHAN];
+
+		spin_lock_irqsave(&rx_chan->vc.lock, flags);
+		vd = vchan_next_desc(&rx_chan->vc);
+		if (vd)
+			list_del(&vd->node);
+		spin_unlock_irqrestore(&rx_chan->vc.lock, flags);
+	}
+
+	if (!vd) {
+		spin_lock_irqsave(&gchan->vc.lock, flags);
+		vd = vchan_next_desc(&gchan->vc);
+		if (vd)
+			list_del(&vd->node);
+		spin_unlock_irqrestore(&gchan->vc.lock, flags);
+	}
+
+	if (!vd)
+		return;
+
+	gpi_desc = to_gpi_desc(vd);
+	result.result = DMA_TRANS_ABORTED;
+	result.residue = gpi_desc->len;
+
+	dma_cookie_complete(&vd->tx);
+	dmaengine_desc_get_callback_invoke(&vd->tx, &result);
+	kfree(gpi_desc);
 }
 
 /* process all events */
@@ -1082,6 +1171,7 @@ static void gpi_process_events(struct gpii *gpii)
 	u32 chid, type;
 
 	cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
+	dma_rmb();
 	rp = to_virtual(ev_ring, cntxt_rp);
 
 	do {
@@ -1111,7 +1201,9 @@ static void gpi_process_events(struct gpii *gpii)
 							    &gpi_event->immediate_data_event);
 				break;
 			case QUP_NOTIF_EV_TYPE:
-				dev_dbg(gpii->gpi_dev->dev, "QUP_NOTIF_EV_TYPE\n");
+				gchan = &gpii->gchan[chid];
+				gpi_process_qup_notif_event(gchan,
+							    &gpi_event->qup_notif_event);
 				break;
 			default:
 				dev_dbg(gpii->gpi_dev->dev,
@@ -1123,8 +1215,10 @@ static void gpi_process_events(struct gpii *gpii)
 
 		/* clear pending IEOB events */
 		gpi_write_reg(gpii, gpii->ieob_clr_reg, BIT(0));
+		mb();
 
 		cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
+		dma_rmb();
 		rp = to_virtual(ev_ring, cntxt_rp);
 
 	} while (rp != ev_ring->rp);
@@ -1473,6 +1567,8 @@ static int gpi_terminate_all(struct dma_chan *chan)
 
 	/* stop the channel */
 	for (i = schid; i < echid; i++) {
+		u32 ch_state;
+
 		gchan = &gpii->gchan[i];
 
 		/* disable ch state so no more TRE processing */
@@ -1480,8 +1576,12 @@ static int gpi_terminate_all(struct dma_chan *chan)
 		gchan->pm_state = PREPARE_TERMINATE;
 		write_unlock_irq(&gpii->pm_lock);
 
-		/* send command to Stop the channel */
-		ret = gpi_stop_chan(gchan);
+		ch_state = gpi_read_reg(gpii, gchan->ch_cntxt_base_reg +
+					CNTXT_0_CONFIG);
+		ch_state = FIELD_GET(GPII_n_CH_k_CNTXT_0_CHSTATE, ch_state);
+		if (ch_state == CH_STATE_STARTED ||
+		    ch_state == CH_STATE_STOP_IN_PROC)
+			ret = gpi_stop_chan(gchan);
 	}
 
 	/* reset the channels (clears any pending tre) */
@@ -1667,10 +1767,12 @@ static int gpi_create_i2c_tre(struct gchan *chan, struct gpi_desc *desc,
 
 		tre->dword[3] = u32_encode_bits(TRE_TYPE_GO, TRE_FLAGS_TYPE);
 
-		if (i2c->multi_msg)
+		if (i2c->multi_msg) {
 			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_LINK);
-		else
+			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_IEOB);
+		} else {
 			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_CHAIN);
+		}
 	}
 
 	if (i2c->op == I2C_READ || i2c->multi_msg == false) {
@@ -1913,7 +2015,7 @@ static int gpi_ch_init(struct gchan *gchan)
 	}
 
 	/* allocate memory for event ring */
-	elements = CHAN_TRES << ev_factor;
+	elements = max(gpii->gchan[0].ring_entries, gpii->gchan[1].ring_entries) << ev_factor;
 	ret = gpi_alloc_ring(&gpii->ev_ring, elements,
 			     sizeof(union gpi_event), gpii);
 	if (ret)
@@ -2052,7 +2154,7 @@ static int gpi_alloc_chan_resources(struct dma_chan *chan)
 	mutex_lock(&gpii->ctrl_lock);
 
 	/* allocate memory for transfer ring */
-	ret = gpi_alloc_ring(&gchan->ch_ring, CHAN_TRES,
+	ret = gpi_alloc_ring(&gchan->ch_ring, gchan->ring_entries,
 			     sizeof(struct gpi_tre), gpii);
 	if (ret)
 		goto xfer_alloc_err;
@@ -2113,7 +2215,7 @@ static struct dma_chan *gpi_of_dma_xlate(struct of_phandle_args *args,
 					 struct of_dma *of_dma)
 {
 	struct gpi_dev *gpi_dev = (struct gpi_dev *)of_dma->of_dma_data;
-	u32 seid, chid;
+	u32 seid, chid, reserved = 0, entries = CHAN_TRES;
 	int gpii;
 	struct gchan *gchan;
 
@@ -2131,8 +2233,27 @@ static struct dma_chan *gpi_of_dma_xlate(struct of_phandle_args *args,
 
 	seid = args->args[1];
 
-	/* find next available gpii to use */
-	gpii = gpi_find_avail_gpii(gpi_dev, seid);
+	if (gpi_dev->legacy) {
+		if (args->args_count != 5 || args->args[4] & ~GENMASK(4, 0))
+			return NULL;
+		entries = args->args[3];
+		if (entries < 2 || entries > 1024 || !is_power_of_2(entries))
+			return NULL;
+		reserved = FIELD_GET(GENMASK(4, 1), args->args[4]);
+	}
+
+	if (reserved) {
+		struct gchan *peer;
+
+		gpii = reserved - 1;
+		if (!(BIT(gpii) & gpi_dev->static_mask))
+			return NULL;
+		peer = &gpi_dev->gpiis[gpii].gchan[chid ^ 1];
+		if (peer->vc.chan.client_count && peer->seid != seid)
+			return NULL;
+	} else {
+		gpii = gpi_find_avail_gpii(gpi_dev, seid);
+	}
 	if (gpii < 0) {
 		dev_err(gpi_dev->dev, "no available gpii instances\n");
 		return NULL;
@@ -2145,6 +2266,8 @@ static struct dma_chan *gpi_of_dma_xlate(struct of_phandle_args *args,
 		return NULL;
 	}
 
+	gchan->ring_entries = entries;
+	gchan->irq_completion = gpi_dev->legacy && !(args->args[4] & BIT(0));
 	gchan->seid = seid;
 	gchan->protocol = args->args[2];
 
@@ -2168,14 +2291,17 @@ static int gpi_probe(struct platform_device *pdev)
 		return PTR_ERR(gpi_dev->regs);
 	gpi_dev->ee_base = gpi_dev->regs;
 
-	ret = of_property_read_u32(gpi_dev->dev->of_node, "dma-channels",
+	gpi_dev->legacy = of_device_is_compatible(pdev->dev.of_node, "qcom,gpi-dma");
+	ret = of_property_read_u32(pdev->dev.of_node,
+			gpi_dev->legacy ? "qcom,max-num-gpii" : "dma-channels",
 				   &gpi_dev->max_gpii);
 	if (ret) {
 		dev_err(gpi_dev->dev, "missing 'max-no-gpii' DT node\n");
 		return ret;
 	}
 
-	ret = of_property_read_u32(gpi_dev->dev->of_node, "dma-channel-mask",
+	ret = of_property_read_u32(pdev->dev.of_node,
+			gpi_dev->legacy ? "qcom,gpii-mask" : "dma-channel-mask",
 				   &gpi_dev->gpii_mask);
 	if (ret) {
 		dev_err(gpi_dev->dev, "missing 'gpii-mask' DT node\n");
@@ -2183,9 +2309,21 @@ static int gpi_probe(struct platform_device *pdev)
 	}
 
 	ee_offset = (uintptr_t)device_get_match_data(gpi_dev->dev);
-	gpi_dev->ee_base = gpi_dev->ee_base - ee_offset;
-
 	gpi_dev->ev_factor = EV_FACTOR;
+	if (gpi_dev->legacy) {
+		if (of_property_read_u32(pdev->dev.of_node, "qcom,gpi-ee-offset", &ee_offset) ||
+		    of_property_read_u32(pdev->dev.of_node, "qcom,ev-factor", &gpi_dev->ev_factor))
+			return -EINVAL;
+		of_property_read_u32(pdev->dev.of_node, "qcom,static-gpii-mask",
+				     &gpi_dev->static_mask);
+		if ((ee_offset && ee_offset != 0x10000) || gpi_dev->ev_factor > 4)
+			return -EINVAL;
+	}
+	if (!gpi_dev->max_gpii || gpi_dev->max_gpii > 32 ||
+	    (gpi_dev->static_mask & gpi_dev->gpii_mask) ||
+	    ((gpi_dev->static_mask | gpi_dev->gpii_mask) & ~GENMASK(gpi_dev->max_gpii - 1, 0)))
+		return -EINVAL;
+	gpi_dev->ee_base -= ee_offset;
 
 	ret = dma_set_mask(gpi_dev->dev, DMA_BIT_MASK(64));
 	if (ret) {
@@ -2204,7 +2342,7 @@ static int gpi_probe(struct platform_device *pdev)
 		struct gpii *gpii = &gpi_dev->gpiis[i];
 		int chan;
 
-		if (!((1 << i) & gpi_dev->gpii_mask))
+		if (!(BIT(i) & (gpi_dev->gpii_mask | gpi_dev->static_mask)))
 			continue;
 
 		/* set up ev cntxt register map */
@@ -2289,6 +2427,7 @@ static int gpi_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id gpi_of_match[] = {
+	{ .compatible = "qcom,gpi-dma" },
 	{ .compatible = "qcom,sdm845-gpi-dma", .data = (void *)0x0 },
 	{ .compatible = "qcom,sm6350-gpi-dma", .data = (void *)0x10000 },
 	/*

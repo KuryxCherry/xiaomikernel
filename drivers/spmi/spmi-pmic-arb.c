@@ -15,6 +15,8 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/of_platform.h>
+#include <linux/soc/qcom/spmi-pmic-arb.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/spmi.h>
@@ -318,7 +320,6 @@ static int pmic_arb_wait_for_done(struct spmi_controller *ctrl,
 			if (status & PMIC_ARB_STATUS_FAILURE) {
 				dev_err(&ctrl->dev, "%s: %#x %#x: transaction failed (%#x) reg: 0x%x\n",
 					__func__, sid, addr, status, offset);
-				WARN_ON(1);
 				return -EIO;
 			}
 
@@ -1120,15 +1121,34 @@ static u16 pmic_arb_find_apid(struct spmi_pmic_arb_bus *bus, u16 ppid)
 	return apid;
 }
 
+/* The legacy v7 binding describes each SPMI bus as a separate platform
+ * device. Both have the same transaction windows, but own disjoint APIDs
+ * and separate configuration and interrupt windows.
+ */
+static void __iomem *pmic_arb_map_window(struct platform_device *pdev, const char *name)
+{
+	struct resource *res;
+	void __iomem *base;
+
+	if (!of_property_present(pdev->dev.of_node, "qcom,bus-id"))
+		return devm_platform_ioremap_resource_byname(pdev, name);
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+	if (!res)
+		return ERR_PTR(-EINVAL);
+	base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	return base ?: ERR_PTR(-ENOMEM);
+}
+
 static int pmic_arb_get_obsrvr_chnls_v2(struct platform_device *pdev)
 {
 	struct spmi_pmic_arb *pmic_arb = platform_get_drvdata(pdev);
 
-	pmic_arb->rd_base = devm_platform_ioremap_resource_byname(pdev, "obsrvr");
+	pmic_arb->rd_base = pmic_arb_map_window(pdev, "obsrvr");
 	if (IS_ERR(pmic_arb->rd_base))
 		return PTR_ERR(pmic_arb->rd_base);
 
-	pmic_arb->wr_base = devm_platform_ioremap_resource_byname(pdev, "chnls");
+	pmic_arb->wr_base = pmic_arb_map_window(pdev, "chnls");
 	if (IS_ERR(pmic_arb->wr_base))
 		return PTR_ERR(pmic_arb->wr_base);
 
@@ -1661,6 +1681,14 @@ static const struct irq_domain_ops pmic_arb_irq_domain_ops = {
 	.translate = qpnpint_irq_domain_translate,
 };
 
+static void spmi_pmic_arb_remove_irq_domain(void *data)
+{
+	struct spmi_pmic_arb_bus *bus = data;
+
+	irq_set_chained_handler_and_data(bus->irq, NULL, NULL);
+	irq_domain_remove(bus->domain);
+}
+
 static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 				  struct device_node *node,
 				  struct spmi_pmic_arb *pmic_arb)
@@ -1671,8 +1699,17 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 	struct spmi_controller *ctrl;
 	void __iomem *intr;
 	void __iomem *cnfg;
+	u32 hw_bus = bus_index;
 	int index, ret;
 	int irq;
+
+	if (bus_index >= ARRAY_SIZE(pmic_arb->buses))
+		return -EINVAL;
+	if (of_property_present(node, "qcom,bus-id") &&
+	    (pmic_arb->ver_ops != &pmic_arb_v7 ||
+	     of_property_read_u32(node, "qcom,bus-id", &hw_bus) ||
+	     hw_bus >= PMIC_ARB_MAX_BUSES))
+		return dev_err_probe(dev, -EINVAL, "invalid SPMI hardware bus ID\n");
 
 	ctrl = devm_spmi_controller_alloc(dev, sizeof(*bus));
 	if (IS_ERR(ctrl))
@@ -1729,9 +1766,9 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 	bus->cnfg = cnfg;
 	bus->irq = irq;
 	bus->spmic = ctrl;
-	bus->id = bus_index;
+	bus->id = hw_bus;
 
-	ret = pmic_arb->ver_ops->init_apid(bus, bus_index);
+	ret = pmic_arb->ver_ops->init_apid(bus, hw_bus);
 	if (ret)
 		return ret;
 
@@ -1746,8 +1783,12 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 	irq_set_chained_handler_and_data(bus->irq,
 					 pmic_arb_chained_irq, bus);
 
+	ret = devm_add_action_or_reset(dev, spmi_pmic_arb_remove_irq_domain, bus);
+	if (ret)
+		return ret;
+
+	/* The SPMI core allocated a globally unique controller number and name. */
 	ctrl->dev.of_node = node;
-	dev_set_name(&ctrl->dev, "spmi-%d", bus_index);
 
 	ret = devm_spmi_controller_add(dev, ctrl);
 	if (ret)
@@ -1780,19 +1821,6 @@ static int spmi_pmic_arb_register_buses(struct spmi_pmic_arb *pmic_arb,
 	return 0;
 }
 
-static void spmi_pmic_arb_deregister_buses(struct spmi_pmic_arb *pmic_arb)
-{
-	int i;
-
-	for (i = 0; i < pmic_arb->buses_available; i++) {
-		struct spmi_pmic_arb_bus *bus = pmic_arb->buses[i];
-
-		irq_set_chained_handler_and_data(bus->irq,
-						 NULL, NULL);
-		irq_domain_remove(bus->domain);
-	}
-}
-
 static int spmi_pmic_arb_probe(struct platform_device *pdev)
 {
 	struct spmi_pmic_arb *pmic_arb;
@@ -1807,6 +1835,8 @@ static int spmi_pmic_arb_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "core");
+	if (!res)
+		return -EINVAL;
 	core = devm_ioremap(dev, res->start, resource_size(res));
 	if (!core)
 		return -ENOMEM;
@@ -1865,13 +1895,6 @@ static int spmi_pmic_arb_probe(struct platform_device *pdev)
 	return spmi_pmic_arb_register_buses(pmic_arb, pdev);
 }
 
-static void spmi_pmic_arb_remove(struct platform_device *pdev)
-{
-	struct spmi_pmic_arb *pmic_arb = platform_get_drvdata(pdev);
-
-	spmi_pmic_arb_deregister_buses(pmic_arb);
-}
-
 static const struct of_device_id spmi_pmic_arb_match_table[] = {
 	{ .compatible = "qcom,spmi-pmic-arb", },
 	{ .compatible = "qcom,x1e80100-spmi-pmic-arb", },
@@ -1881,12 +1904,84 @@ MODULE_DEVICE_TABLE(of, spmi_pmic_arb_match_table);
 
 static struct platform_driver spmi_pmic_arb_driver = {
 	.probe		= spmi_pmic_arb_probe,
-	.remove		= spmi_pmic_arb_remove,
 	.driver		= {
 		.name	= "spmi_pmic_arb",
 		.of_match_table = spmi_pmic_arb_match_table,
 	},
 };
+/**
+ * spmi_pmic_arb_map_address() - resolve a PMIC register's writable channel window
+ * @dev: consumer carrying the qcom,pmic-arb phandle
+ * @spmi_address: four-bit slave ID followed by the 16-bit SPMI address
+ * @res_out: physical MMIO range available to the requesting execution environment
+ */
+int spmi_pmic_arb_map_address(const struct device *dev, u32 spmi_address,
+			      struct resource *res_out)
+{
+	struct device_node *np __free(device_node) = NULL;
+	struct platform_device *pdev;
+	struct spmi_pmic_arb *arb;
+	struct spmi_pmic_arb_bus *bus = NULL;
+	struct resource *window;
+	resource_size_t size;
+	unsigned long flags;
+	int offset, i, ret = -EPROBE_DEFER;
+
+	if (!dev || !res_out || spmi_address > GENMASK(19, 0))
+		return -EINVAL;
+	np = of_parse_phandle(dev->of_node, "qcom,pmic-arb", 0);
+	if (!np)
+		return -ENODEV;
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		pdev = of_find_device_by_node(np->parent);
+	if (!pdev)
+		return -EPROBE_DEFER;
+
+	device_lock(&pdev->dev);
+	if (pdev->dev.driver != &spmi_pmic_arb_driver.driver)
+		goto out;
+	arb = platform_get_drvdata(pdev);
+	for (i = 0; i < arb->buses_available; i++)
+		if (arb->buses[i]->spmic->dev.of_node == np) {
+			bus = arb->buses[i];
+			break;
+		}
+	if (!bus) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	if (arb->ver_ops == &pmic_arb_v1)
+		size = 0x80;
+	else if (arb->ver_ops == &pmic_arb_v5)
+		size = SZ_64K;
+	else
+		size = SZ_4K;
+	window = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+					      arb->ver_ops == &pmic_arb_v1 ? "core" : "chnls");
+	raw_spin_lock_irqsave(&bus->lock, flags);
+	offset = arb->ver_ops->offset(bus, spmi_address >> 16, (u16)spmi_address,
+				      PMIC_ARB_CHANNEL_RW);
+	raw_spin_unlock_irqrestore(&bus->lock, flags);
+	if (offset < 0) {
+		ret = offset;
+		goto out;
+	}
+	if (!window || resource_size(window) < size || offset > resource_size(window) - size) {
+		ret = -ERANGE;
+		goto out;
+	}
+
+	*res_out = (struct resource)DEFINE_RES_MEM(window->start + offset, size);
+	ret = 0;
+out:
+	device_unlock(&pdev->dev);
+	put_device(&pdev->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(spmi_pmic_arb_map_address);
+
 module_platform_driver(spmi_pmic_arb_driver);
 
 MODULE_DESCRIPTION("Qualcomm MSM SPMI Controller (PMIC Arbiter) driver");

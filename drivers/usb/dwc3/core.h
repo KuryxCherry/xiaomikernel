@@ -746,6 +746,7 @@ struct dwc3_event_buffer {
  *		combo_num = 'b00
  */
 struct dwc3_ep {
+	u8 gsi_intr;
 	struct usb_ep		endpoint;
 	struct delayed_work	nostream_work;
 	struct list_head	cancelled_list;
@@ -1194,6 +1195,7 @@ struct dwc3_glue_ops {
  *			 represents interface_id.
  */
 struct dwc3 {
+	struct dwc3_gsi *gsi;
 	struct work_struct	drd_work;
 	struct dwc3_trb		*ep0_trb;
 	void			*bounce;
@@ -1383,6 +1385,7 @@ struct dwc3 {
 	unsigned		three_stage_setup:1;
 	unsigned		dis_start_transfer_quirk:1;
 	unsigned		usb3_lpm_capable:1;
+	unsigned		ss_lanes_released:1;
 	unsigned		usb2_lpm_disable:1;
 	unsigned		usb2_gadget_lpm_disable:1;
 
