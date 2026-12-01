@@ -696,7 +696,6 @@ static struct clk_hw *kalama_rpmh_clocks[] = {
 static const struct clk_rpmh_desc clk_rpmh_kalama = {
 	.clks = kalama_rpmh_clocks,
 	.num_clks = ARRAY_SIZE(kalama_rpmh_clocks),
-	.clka_optional = true,
 };
 
 static struct clk_hw *sm8550_rpmh_clocks[] = {
