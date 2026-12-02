@@ -199,8 +199,8 @@ jobs:
           export PATH="${HOME}/.local/bin:${CCACHE_BIN}:${WS}/toolchain/clang/bin:${HOME}/.cargo/bin:${PATH}"
           export LD_LIBRARY_PATH="${HOME}/.local/lib:${LD_LIBRARY_PATH:-}"
           export CCACHE_DIR="${HOME}/.cache/ccache"
-          export KBUILD_BUILD_USER="github-actions"
-          export KBUILD_BUILD_HOST="socrates-618-ci"
+          export KBUILD_BUILD_USER="nobody"
+          export KBUILD_BUILD_HOST="android-build"
           mkdir -p "${CCACHE_DIR}"
 
           if ls "${WS}/toolchain/clang/lib"/libclang.so* >/dev/null 2>&1; then
@@ -230,7 +230,7 @@ jobs:
 
           cd "${KSRC}"
           make "${MAKE_ARGS[@]}" rustavailable
-          make -j"$(nproc)" "${MAKE_ARGS[@]}" gki_defconfig socrates_618.config
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" gki_defconfig vendor/kalama_GKI.config vendor/socrates_GKI.config
 
           if [ "${{ inputs.lto_mode }}" = "thin" ]; then
             ./scripts/config --file "${KOUT}/.config" \

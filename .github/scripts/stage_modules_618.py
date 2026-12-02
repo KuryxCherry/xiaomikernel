@@ -174,7 +174,7 @@ RECOVERY_EXTRAS = [
     # Touchscreen (Xiaomi Touch + QTS + Goodix GT9916S SPI)
     "xiaomi_touch.ko",
     "qts.ko",
-    "goodix_ts.ko",
+    "goodix_core.ko",
     # Thermal / ADC / Battery / Power basics for charger/recovery mode
     "qcom-vadc-common.ko",
     "qcom-spmi-adc5-gen3.ko",
@@ -384,7 +384,7 @@ VENDOR_DLKM_REQUIRED = [
     "msm_drm.ko",
     "msm_kgsl.ko",
     "qts.ko",
-    "goodix_ts.ko",
+    "goodix_core.ko",
     # Audio DLKM (including Cirrus Logic CS35L41 stereo speaker amp)
     "audio_pkt_dlkm.ko",
     "audio_prm_dlkm.ko",
