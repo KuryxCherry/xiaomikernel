@@ -34,6 +34,16 @@ on:
         required: false
         default: ""
         type: string
+      pack_ak3:
+        description: "模块全通后打包可刷入 3 合 1 AnyKernel3 刷机包"
+        required: false
+        default: true
+        type: boolean
+      export_raw_images:
+        description: "额外导出裸 Image 和 vendor_dlkm.img"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -45,6 +55,7 @@ concurrency:
 env:
   CLANG_VERSION: r596125
   CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r596125.tar.gz
+  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3.git
   RUST_VERSION: "1.91.1"
   CCACHE_COMPRESS: "1"
   CCACHE_COMPRESSLEVEL: "6"
@@ -344,6 +355,14 @@ jobs:
           rmnet = "qcom/opensource/datarmnet/core"
 
           targets = [
+              ("hwid", "xiaomi/hwid", []),
+              ("mi-disp-notifier", "xiaomi/mi_disp_notifier", []),
+              ("wl2866d", "xiaomi/wl2866d", []),
+              ("mi-thermal-interface", "xiaomi/mi_thermal_interface", [
+                  "CONFIG_MI_THERMAL_MULTI_CHARGE=y",
+              ]),
+              ("xiaomi-touch", "xiaomi/xiaomi_touch", []),
+              ("goodix-fod", "xiaomi/goodix_fod", []),
               ("qti-battery-charger", "xiaomi/power-charger", [
                   "CONFIG_QTI_BATTERY_CHARGER=m",
                   "CONFIG_MI_WIRELESS=y",
@@ -362,7 +381,12 @@ jobs:
               ("hw_fence", f"{mm}/hw_fence", [f"MSM_HW_FENCE_ROOT={ext}/{mm}/"]),
               ("display", f"{display}/msm", [f"DISPLAY_ROOT={ext}/{display}", f"KERNEL_SRC={ksrc}", "CONFIG_ARCH_KALAMA=y"]),
               ("gpu", gpu, [f"KGSL_PATH={ext}/{gpu}", f"KERNEL_SRC={ksrc}", "CONFIG_ARCH_KALAMA=y", "CONFIG_QCOM_KGSL=m", "CONFIG_ARM_SMMU=y", "CONFIG_CORESIGHT="]),
-              ("audio", audio, [f"AUDIO_ROOT={ext}/{audio}", kcflags_str + f" -I{ext}/{audio}/include", "MODNAME=audio_dlkm", "BOARD_PLATFORM=kalama", "CONFIG_ARCH_KALAMA=y"]),
+              ("audio", audio, [
+                  f"AUDIO_ROOT={ext}/{audio}",
+                  kcflags_str + f" -I{ext}/{audio}/include",
+                  "MODNAME=audio_dlkm", "BOARD_PLATFORM=kalama", "CONFIG_ARCH_KALAMA=y",
+                  "TARGET_PRODUCT=kalama_socrates", "CONFIG_SND_SOC_CS35L41=m",
+              ]),
               ("ipa", ipa, [f"DATAIPA_ROOT={ext}/{ipa}", "CONFIG_ARCH_KALAMA=y", "CONFIG_IPA3=m", "CONFIG_IPA3_MHI_PRIME_MANAGER=n"]),
               ("camera", camera, [f"CAMERA_KERNEL_ROOT={ext}/{camera}", f"KERNEL_ROOT={ksrc}", f"KERNEL_SRC={ksrc}", "CONFIG_SPECTRA_CAMERA=m", "BOARD_PLATFORM=kalama", "MODNAME=camera"]),
               ("video", video, [f"VIDEO_ROOT={ext}/{video}", "CONFIG_ARCH_KALAMA=y", "BOARD_PLATFORM=kalama"]),
@@ -477,7 +501,57 @@ jobs:
           PY
           ccache -s | tee "${{ github.workspace }}/dist/ccache_stats.txt"
 
-      - name: 上传构建产物与外置模块审计日志
+      - name: 分区整理模块依赖闭包并打包 3 合 1 AnyKernel3 刷机包
+        id: pack
+        if: ${{ inputs.pack_ak3 && inputs.only_modules == '' && steps.extmods.outputs.failed == '0' }}
+        env:
+          WS: ${{ github.workspace }}
+          KERNEL_OUT: ${{ github.workspace }}/out/socrates-618
+          PARTITIONS_DIR: ${{ github.workspace }}/out/partitions
+          DIST_DIR: ${{ github.workspace }}/dist
+          KERNEL_VER: ${{ steps.kernel.outputs.kver }}
+          ANYKERNEL_REPO: ${{ env.ANYKERNEL_REPO }}
+          LTO_MODE: ${{ inputs.lto_mode }}
+          SHORT_SHA: ${{ steps.kernel.outputs.short_sha }}
+          EXPORT_RAW: ${{ inputs.export_raw_images }}
+        run: |
+          set -euo pipefail
+          BUILD_DATE=$(date +%Y%m%d-%H%M)
+          export BUILD_DATE
+
+          # Build full combined symvers (vmlinux + in-tree + out-of-tree) for depmod -e -E check
+          cat "${KERNEL_OUT}/Module.symvers" "${KERNEL_OUT}/socrates-outtree-all.symvers" \
+            | awk '!seen[$2]++' > "${KERNEL_OUT}/socrates-full-Module.symvers"
+
+          python3 -m py_compile "${WS}/kernel/xiaomi/socrates/.github/scripts/stage_modules_618.py"
+          bash -n "${WS}/kernel/xiaomi/socrates/.github/scripts/pack_anykernel_618.sh"
+
+          python3 "${WS}/kernel/xiaomi/socrates/.github/scripts/stage_modules_618.py" \
+            --mod-stage "${WS}/out/modules_stage" \
+            --out-parts "${PARTITIONS_DIR}" \
+            --kver "${KERNEL_VER}" \
+            --symvers "${KERNEL_OUT}/socrates-full-Module.symvers" \
+            --report "${DIST_DIR}/module_report.txt"
+
+          # Remove pre-copied raw Image if export_raw_images is false so artifact stays clean
+          if [ "${EXPORT_RAW}" != "true" ]; then
+            rm -f "${DIST_DIR}/Image"
+          fi
+
+          bash "${WS}/kernel/xiaomi/socrates/.github/scripts/pack_anykernel_618.sh"
+
+          {
+            echo ""
+            echo "### AnyKernel3 Package"
+            echo ""
+            cat "${DIST_DIR}/module_report.txt"
+            echo ""
+            echo '```'
+            cat "${DIST_DIR}/SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传构建产物与 AnyKernel3 刷机包
         if: always()
         uses: actions/upload-artifact@v4
         with:
