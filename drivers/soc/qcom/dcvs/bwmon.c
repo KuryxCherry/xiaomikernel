@@ -1789,6 +1789,7 @@ static const struct of_device_id qcom_bwmon_match_table[] = {
 	{ .compatible = "qcom,bwmon5", .data = &spec[4] },
 	{}
 };
+MODULE_DEVICE_TABLE(of, qcom_bwmon_match_table);
 
 static int qcom_bwmon_driver_probe(struct platform_device *pdev)
 {

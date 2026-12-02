@@ -44,6 +44,11 @@ on:
         required: false
         default: false
         type: boolean
+      bringup_safe:
+        description: "首启诊断容错模式（开启 CFI_PERMISSIVE、关闭 UBSAN_TRAP 与 PANIC_ON_OOPS，保留日志打印不直接触发重启）"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -241,10 +246,17 @@ jobs:
               -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE
           fi
 
+          if [ "${{ inputs.bringup_safe }}" = "true" ]; then
+            ./scripts/config --file "${KOUT}/.config" \
+              -e CFI_PERMISSIVE \
+              -d UBSAN_TRAP \
+              -d PANIC_ON_OOPS
+          fi
+
           make -j"$(nproc)" "${MAKE_ARGS[@]}" olddefconfig
 
           echo "=== Verified key 6.18 .config entries ==="
-          grep -E '^(CONFIG_LOCALVERSION|CONFIG_RUST|CONFIG_ASHMEM|CONFIG_LTO_|CONFIG_DEBUG_INFO_BTF|CONFIG_KALAMA_GCC|CONFIG_PINCTRL_KALAMA|CONFIG_INTERCONNECT_QCOM_SM8550|CONFIG_SCHED_WALT|CONFIG_CPU_IDLE_GOV_QCOM_LPM|CONFIG_QCOM_DCVS|CONFIG_QCOM_SPMI_ADC5_GEN3|CONFIG_IR_SPI|CONFIG_MTD_OOPS)' "${KOUT}/.config" || true
+          grep -E '^(# )?CONFIG_(LOCALVERSION|RUST|ASHMEM|LTO_|DEBUG_INFO_BTF|CFI|UBSAN_TRAP|PANIC_ON_OOPS|PSTORE_RAM|KALAMA_GCC|PINCTRL_KALAMA|INTERCONNECT_QCOM_SM8550|SCHED_WALT|CPU_IDLE_GOV_QCOM_LPM|QCOM_DCVS|QCOM_SPMI_ADC5_GEN3|IR_SPI|MTD_OOPS)' "${KOUT}/.config" || true
 
           make -j"$(nproc)" "${MAKE_ARGS[@]}" \
             'RUSTFLAGS_ashmem.o=-A unreachable_code' \
@@ -543,6 +555,8 @@ jobs:
           {
             echo ""
             echo "### AnyKernel3 Package"
+            echo ""
+            echo "Bring-up safe mode (CFI_PERMISSIVE / no UBSAN_TRAP / no PANIC_ON_OOPS): ${{ inputs.bringup_safe }}"
             echo ""
             cat "${DIST_DIR}/module_report.txt"
             echo ""

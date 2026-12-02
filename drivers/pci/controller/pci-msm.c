@@ -8118,6 +8118,7 @@ static struct pci_driver msm_pci_driver = {
 
 static const struct of_device_id msm_pcie_match[] = {
 	{ .compatible = "qcom,kalama-pcie", },
+	{ .compatible = "qcom,pci-msm", },
 	{}
 };
 
