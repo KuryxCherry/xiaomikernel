@@ -307,7 +307,7 @@ jobs:
           all_sv.write_text("\n".join(by_sym.values()) + ("\n" if by_sym else ""))
 
           defs = [l.strip() for l in conf.read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
-          kcflags_str = "KCFLAGS=-Wno-unused-but-set-global " + " ".join(defs)
+          kcflags_str = "KCFLAGS=-Wno-misleading-indentation -Wno-unknown-warning-option " + " ".join(defs)
 
           env = os.environ.copy()
           home = pathlib.Path.home()
@@ -322,7 +322,7 @@ jobs:
               "CC=clang", "HOSTCC=clang", "HOSTCXX=clang++",
               f"PAHOLE={home}/.local/bin/pahole",
               f"NOSTDINC_FLAGS=-nostdinc -I{vinc} -I{vinc}/uapi",
-              "HOSTCFLAGS=-Wno-unused-but-set-global",
+              "HOSTCFLAGS=-Wno-unknown-warning-option",
               kcflags_str,
               f"-j{jobs}",
           ]
